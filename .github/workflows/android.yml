@@ -54,10 +54,18 @@ jobs:
       # and the legacy `tools` package no longer exists in the SDK repository
       # (first CI run failed exactly there). We only accept licenses and
       # install the exact pinned components.
+      # The runner image ships cmdline-tools but does not put their bin dir on
+      # PATH (second CI run failed with `sdkmanager: command not found`), so
+      # resolve the highest installed cmdline-tools and use its sdkmanager by
+      # absolute path, which also survives PATH propagation issues.
       - name: Install pinned SDK components
         run: |
-          yes | sdkmanager --licenses > /dev/null
-          sdkmanager --install \
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          CMDLINE="$(ls -d "$SDK_ROOT"/cmdline-tools/*/bin 2>/dev/null | sort -V | tail -1)"
+          echo "sdkmanager: $CMDLINE/sdkmanager"
+          "$CMDLINE/sdkmanager" --version
+          yes | "$CMDLINE/sdkmanager" --licenses > /dev/null
+          "$CMDLINE/sdkmanager" --install \
             "platforms;android-37" \
             "build-tools;37.0.0" \
             "ndk;28.2.13676358" \
