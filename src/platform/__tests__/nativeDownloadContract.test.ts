@@ -72,7 +72,8 @@ describe('MnemoDownloadModule native contract', () => {
     expect(flat).toContain(
       'if (isCanceled(id)) throw CancellationException("Download cancelled")',
     );
-    expect(flat).toContain('override fun onCancelled()');
+    // RN 0.89 has no onCancelled hook; teardown happens in invalidate().
+    expect(flat).toContain('override fun invalidate()');
   });
 
   it('validates size, then SHA-256, then ETag before finalising', () => {
