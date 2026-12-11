@@ -33,6 +33,12 @@ local.properties
 .cxx/
 *.keystore
 !debug.keystore
+# Android release signing secrets: never commit these.
+# The canonical signing config lives in android/keystore.properties (Gradle root
+# project = android/), but ignore it at both roots to be safe.
+/keystore.properties
+/android/keystore.properties
+*.jks
 .kotlin/
 
 # node.js
