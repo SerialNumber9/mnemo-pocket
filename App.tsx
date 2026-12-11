@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { StatusBar, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
+import { DemoModeBanner } from './src/ui/components/DemoModeBanner';
 import { AppProvider } from './src/ui/context/AppContext';
 import { ChatScreen } from './src/ui/screens/ChatScreen';
 import { MemoryInspectorScreen } from './src/ui/screens/MemoryInspectorScreen';
@@ -21,6 +22,9 @@ function App() {
         <StatusBar barStyle="light-content" />
         <SafeAreaView style={styles.root}>
           <View style={styles.body}>
+            {/* Mounted across tab switches so the banner's session dismissal
+                survives leaving and re-entering the chat tab. */}
+            <DemoModeBanner active={tab === 'chat'} onGoToModels={() => setTab('models')} />
             {tab === 'chat' && <ChatScreen />}
             {tab === 'memory' && <MemoryInspectorScreen />}
             {tab === 'models' && <ModelHubScreen />}
