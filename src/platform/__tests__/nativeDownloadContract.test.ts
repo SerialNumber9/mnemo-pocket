@@ -109,6 +109,15 @@ describe('MnemoDownloadModule native contract', () => {
     expect(flat).toContain('activeFiles.putIfAbsent(request.fileName, id)');
   });
 
+  it('discards a stale partial instead of keeping a no-op guard', () => {
+    expect(flat).not.toMatch(/\/\/ Expected checksum is known; keep the partial/);
+    expect(flat).toContain(
+      'if (partial.exists() && existingEtag == null && req.etag == null && req.sha256.isNullOrBlank())',
+    );
+    expect(flat).toContain('Cannot discard stale partial file');
+    expect(flat).toContain('meta.delete()');
+  });
+
   it('clamps chunk size into a memory-safe range and defaults to 1 MiB', () => {
     expect(flat).toContain(
       'chunkBytes = options.getInt("chunkBytes").takeIf { it in 64 * 1024..8 * 1024 * 1024 } ?: 1024 * 1024',

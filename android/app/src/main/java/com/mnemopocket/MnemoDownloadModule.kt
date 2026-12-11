@@ -179,8 +179,11 @@ class MnemoDownloadModule(private val reactCtx: ReactApplicationContext) :
     }
 
     // A stale partial whose source/etag no longer matches is discarded instead of appended.
-    if (partial.exists() && existingEtag == null && req.etag == null && !req.sha256.isNullOrBlank()) {
-      // Expected checksum is known; keep the partial and re-check at the end.
+    // Without a matching meta etag, a request etag or an expected checksum there is
+    // nothing that can vouch for the bytes already on disk, so restart from zero.
+    if (partial.exists() && existingEtag == null && req.etag == null && req.sha256.isNullOrBlank()) {
+      if (!partial.delete()) throw IOException("Cannot discard stale partial file")
+      meta.delete()
     }
 
     var offset = if (partial.exists()) partial.length() else 0L

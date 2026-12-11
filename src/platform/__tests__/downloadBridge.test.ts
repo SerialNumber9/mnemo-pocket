@@ -13,7 +13,7 @@
  * singletons, so mixing registries yields a bridge whose emitter is not the one
  * the test holds.
  */
-import type { NativeEventEmitter, Platform } from 'react-native';
+import type { NativeEventEmitter } from 'react-native';
 import type { DownloadEvent, DownloadRequest } from '../modelDownload';
 
 const MODELS_DIR = '/data/user/0/com.mnemopocket/files/models';
@@ -66,9 +66,9 @@ function doneEvent(overrides: Partial<DownloadEvent> = {}): DownloadEvent {
 interface IsolatedRN {
   bridge: typeof import('../modelDownloadBridge').nativeDownloadBridge;
   fallbackModelsDir: typeof import('../modelDownloadBridge').fallbackModelsDir;
+  DEFAULT_ANDROID_MODELS_DIR: string;
   NativeEventEmitter: typeof NativeEventEmitter;
   NativeModules: Record<string, unknown>;
-  Platform: typeof Platform;
 }
 
 /**
@@ -90,12 +90,14 @@ function loadBridge(native: FakeNativeModule | undefined): IsolatedRN {
     }
     const mod =
       require('../modelDownloadBridge') as typeof import('../modelDownloadBridge');
+    const device =
+      require('../androidDevice') as typeof import('../androidDevice');
     isolated = {
       bridge: mod.nativeDownloadBridge,
       fallbackModelsDir: mod.fallbackModelsDir,
+      DEFAULT_ANDROID_MODELS_DIR: device.DEFAULT_ANDROID_MODELS_DIR,
       NativeEventEmitter: rn.NativeEventEmitter,
       NativeModules,
-      Platform: rn.Platform,
     };
   });
   return isolated;
@@ -182,27 +184,58 @@ describe('nativeDownloadBridge without the native module', () => {
 });
 
 describe('fallbackModelsDir', () => {
-  it('returns the device models dir whenever the snapshot provides one', () => {
+  const device = {
+    totalRamBytes: 8 * 1024 ** 3,
+    gpuAccel: true,
+    availRamBytes: 4 * 1024 ** 3,
+    rssBytes: 0,
+    modelsDir: MODELS_DIR,
+    snapshotsDir: `${MODELS_DIR}/kv_snapshots`,
+  };
+
+  it('returns the snapshot models dir on Android when it is present', () => {
     const env = loadBridge(undefined);
-    const device = {
-      totalRamBytes: 8 * 1024 ** 3,
-      gpuAccel: true,
-      availRamBytes: 4 * 1024 ** 3,
-      rssBytes: 0,
-      modelsDir: MODELS_DIR,
-      snapshotsDir: `${MODELS_DIR}/kv_snapshots`,
-    };
+    expect(env.fallbackModelsDir(device, 'android')).toBe(MODELS_DIR);
+  });
 
-    // Current implementation short-circuits on `Platform.OS !== 'android'` and
-    // still returns the snapshot dir, so the result is platform-independent.
-    jest.replaceProperty(env.Platform, 'OS', 'ios');
-    expect(env.fallbackModelsDir(device)).toBe(MODELS_DIR);
+  it('falls back to the documented app-private dir on Android, never an empty path', () => {
+    const env = loadBridge(undefined);
 
-    jest.replaceProperty(env.Platform, 'OS', 'android');
-    expect(env.fallbackModelsDir(device)).toBe(MODELS_DIR);
+    expect(env.fallbackModelsDir(null, 'android')).toBe(
+      env.DEFAULT_ANDROID_MODELS_DIR,
+    );
+    expect(env.fallbackModelsDir({ ...device, modelsDir: '' }, 'android')).toBe(
+      env.DEFAULT_ANDROID_MODELS_DIR,
+    );
+    expect(
+      env.fallbackModelsDir({ ...device, modelsDir: '   ' }, 'android'),
+    ).toBe(env.DEFAULT_ANDROID_MODELS_DIR);
+    expect(env.DEFAULT_ANDROID_MODELS_DIR).toBe(
+      '/data/user/0/com.mnemopocket/files/models',
+    );
+  });
+
+  it('defaults to the runtime Platform.OS when no platform is passed', () => {
+    const env = loadBridge(undefined);
+    // The RN Jest preset runs as iOS; a non-Android platform must not invent an
+    // Android path.
+    expect(env.fallbackModelsDir(device)).toBeNull();
     expect(env.fallbackModelsDir(null)).toBeNull();
-    // `?? null` only guards null/undefined, so an empty string passes through.
-    expect(env.fallbackModelsDir({ ...device, modelsDir: '' })).toBe('');
-    env.Platform.OS = 'ios';
+  });
+
+  it('returns null on non-Android platforms even when a snapshot is supplied', () => {
+    const env = loadBridge(undefined);
+
+    expect(env.fallbackModelsDir(device, 'ios')).toBeNull();
+    expect(env.fallbackModelsDir(null, 'ios')).toBeNull();
+  });
+
+  it('never returns an empty string on any platform', () => {
+    const env = loadBridge(undefined);
+    for (const platform of ['android', 'ios'] as const) {
+      for (const snapshot of [null, device, { ...device, modelsDir: '' }]) {
+        expect(env.fallbackModelsDir(snapshot, platform)).not.toBe('');
+      }
+    }
   });
 });

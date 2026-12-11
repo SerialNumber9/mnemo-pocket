@@ -56,18 +56,17 @@ render: Jest's 5s default masked intermittent slow starts in earlier full runs.
 `App.test.tsx` should complete well under its explicit 15000ms timeout; a hang
 now indicates a real render loop rather than slow native initialization.
 
-## Known behavior pinned by the new tests (report, do not fix here)
+## Behavior pinned by the tests
 
-- `fallbackModelsDir()` returns `device.modelsDir` for any platform when the
-  snapshot provides one (the `Platform.OS !== 'android'` branch still yields the
-  dir), and returns `''` for an empty-string `modelsDir` rather than `null`.
-- `ModelDownloadCoordinator.pathFor()` passes `modelsDir` through verbatim, so a
-  trailing slash produces a double slash. The native module resolves the final
-  path from `filesDir`, so this is cosmetic; normalise in a follow-up if it
-  matters to logging.
-- `MnemoDownloadModule` has an empty `if` block guarding stale partials
-  (`partial.exists() && existingEtag == null && …`). It is a no-op today; a
-  follow-up should either delete the stale partial or document why it is kept.
+- `fallbackModelsDir()` is platform-aware: on Android it returns the snapshot
+  `modelsDir` when non-blank, otherwise the documented app-private default
+  `/data/user/0/com.mnemopocket/files/models`; it never returns `''`. On
+  non-Android platforms it returns `null`, so callers fail closed.
+- `ModelDownloadCoordinator.pathFor()` (via `localModelPath`) strips trailing
+  separators, so a trailing-slash `modelsDir` still yields a single separator.
+- `MnemoDownloadModule` discards a stale partial (and its sidecar meta) when
+  neither a stored ETag, a request ETag, nor an expected SHA-256 can vouch for
+  the bytes already on disk, restarting the transfer from zero.
 
 ## Expected merge conflicts
 

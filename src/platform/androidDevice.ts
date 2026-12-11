@@ -10,12 +10,16 @@ export interface AndroidDeviceSnapshot extends DeviceInfo {
 }
 
 const GB = 1024 ** 3;
+
+/** Documented app-private models directory (`Context.filesDir/models`). */
+export const DEFAULT_ANDROID_MODELS_DIR = '/data/user/0/com.mnemopocket/files/models';
+
 const FALLBACK: AndroidDeviceSnapshot = {
   totalRamBytes: 12 * GB,
   availRamBytes: 6 * GB,
   rssBytes: 0.25 * GB,
   gpuAccel: true,
-  modelsDir: '/data/user/0/com.mnemopocket/files/models',
+  modelsDir: DEFAULT_ANDROID_MODELS_DIR,
   snapshotsDir: '/data/user/0/com.mnemopocket/files/kv_snapshots',
 };
 

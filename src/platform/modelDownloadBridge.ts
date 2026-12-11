@@ -1,5 +1,8 @@
 import { NativeEventEmitter, NativeModules, Platform } from 'react-native';
-import type { AndroidDeviceSnapshot } from './androidDevice';
+import {
+  DEFAULT_ANDROID_MODELS_DIR,
+  type AndroidDeviceSnapshot,
+} from './androidDevice';
 import type {
   DownloadEvent,
   DownloadRequest,
@@ -46,8 +49,22 @@ export const nativeDownloadBridge: NativeDownloadBridge = {
   },
 };
 
-/** Private app directory hint for platforms without the native module. */
-export function fallbackModelsDir(device: AndroidDeviceSnapshot | null): string | null {
-  if (Platform.OS !== 'android' || device?.modelsDir) return device?.modelsDir ?? null;
-  return null;
+/**
+ * Private app directory hint used when the native module cannot report it.
+ *
+ * Android always resolves to a non-empty app-private path: the snapshot value
+ * when it is present and non-blank, otherwise the documented default
+ * (`filesDir/models`). Other platforms have no Android app-private directory,
+ * so they resolve to `null` and the caller must fail closed.
+ *
+ * `platform` is injectable (defaulting to `Platform.OS`) so the fallback is
+ * deterministic and unit-testable without swapping the RN runtime.
+ */
+export function fallbackModelsDir(
+  device: AndroidDeviceSnapshot | null,
+  platform: string = Platform.OS,
+): string | null {
+  if (platform !== 'android') return null;
+  const modelsDir = device?.modelsDir?.trim();
+  return modelsDir ? modelsDir : DEFAULT_ANDROID_MODELS_DIR;
 }

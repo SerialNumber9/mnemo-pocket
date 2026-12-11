@@ -26,7 +26,9 @@ export function hfDownloadUrl(spec: ModelSpec, repo = HF_REPO): string {
 }
 
 export function localModelPath(modelsDir: string, spec: ModelSpec): string {
-  return `${modelsDir}/${spec.file}`;
+  // Normalise trailing separators so joined paths never contain `//`.
+  const base = modelsDir.replace(/[\\/]+$/, '');
+  return `${base}/${spec.file}`;
 }
 
 /**

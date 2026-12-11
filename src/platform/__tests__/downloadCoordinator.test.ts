@@ -173,14 +173,39 @@ describe('ModelDownloadCoordinator path enforcement', () => {
     coord.dispose();
   });
 
-  it('accepts a trailing-slash directory but pathFor keeps the extra slash', () => {
-    const modelsDir = '/data/data/com.mnemopocket/files/models/';
+  it('normalises trailing separators so pathFor never joins with a double slash', () => {
+    for (const modelsDir of [
+      '/data/data/com.mnemopocket/files/models/',
+      '/data/data/com.mnemopocket/files/models//',
+      '/data/data/com.mnemopocket/files/models\\',
+    ]) {
+      const bridge = new ControlledBridge();
+      const coord = new ModelDownloadCoordinator({ bridge, modelsDir, tier: 1 });
+      const joined = coord.pathFor(model.file);
+      expect(joined).toBe(`/data/data/com.mnemopocket/files/models/${model.file}`);
+      expect(joined).not.toContain('//');
+      coord.dispose();
+    }
+  });
+
+  it('is idempotent for an already-normalised directory', () => {
+    const coord = setup(new ControlledBridge());
+    expect(coord.pathFor(model.file)).toBe(`${MODELS_DIR}/${model.file}`);
+    coord.dispose();
+  });
+
+  it('produces exactly one separator between directory and file', () => {
     const bridge = new ControlledBridge();
-    const coord = new ModelDownloadCoordinator({ bridge, modelsDir, tier: 1 });
-    // Pinned native-side behaviour: validation normalises trailing slashes but
-    // pathFor passes modelsDir through verbatim. The native module resolves the
-    // final path from filesDir, so the double slash never reaches the filesystem.
-    expect(coord.pathFor(model.file)).toBe(`${modelsDir}/${model.file}`);
+    // A trailing slash survives construction validation but must not reach pathFor.
+    const coord = new ModelDownloadCoordinator({
+      bridge,
+      modelsDir: `${MODELS_DIR}/`,
+      tier: 1,
+    });
+    const joined = coord.pathFor(model.file);
+    expect(joined).toBe(`${MODELS_DIR}/${model.file}`);
+    // 7 slash-separated components + leading slash, no empty segments.
+    expect(joined.split('/').filter(Boolean)).toHaveLength(7);
     coord.dispose();
   });
 
