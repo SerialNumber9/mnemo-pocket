@@ -48,11 +48,15 @@ jobs:
       # the SDK licenses; installing a package that is already present is a
       # no-op. CMake is used by AGP to compile the new-architecture appmodules
       # .so and the llama.cpp / op-sqlite native code.
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
+      # ubuntu-latest already ships ANDROID_HOME, cmdline-tools and
+      # platform-tools, so no setup-android action is used:
+      # android-actions/setup-android@v3 runs `sdkmanager "tools"` by default,
+      # and the legacy `tools` package no longer exists in the SDK repository
+      # (first CI run failed exactly there). We only accept licenses and
+      # install the exact pinned components.
       - name: Install pinned SDK components
         run: |
+          yes | sdkmanager --licenses > /dev/null
           sdkmanager --install \
             "platforms;android-37" \
             "build-tools;37.0.0" \
