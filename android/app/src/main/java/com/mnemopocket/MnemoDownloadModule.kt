@@ -288,7 +288,7 @@ class MnemoDownloadModule(private val reactCtx: ReactApplicationContext) :
 
   private fun normalizeEtag(etag: String): String = etag.trim().trim('"').lowercase()
 
-  private fun readMeta(file: File): Meta? {
+  private fun readMeta(file: File): RequestMeta? {
     if (!file.exists()) return null
     val lines = file.readLines()
     if (lines.size < 2) return null
