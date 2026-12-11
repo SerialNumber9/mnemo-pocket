@@ -56,6 +56,12 @@ export class ChatOrchestrator {
       mutex: ResourceMutex;
       nCtx: number;
       snapshotDir?: string;
+      /**
+       * Reloads the foreground GGUF if the engine is currently running the
+       * background model. Called after taking the mutex when a dream yielded
+       * before restoring the foreground. Returns true when it reloaded.
+       */
+      ensureForegroundModel?: () => Promise<boolean>;
     },
   ) {
     this.prefetcher = new Prefetcher(q => this.deps.episodic.recall(this.deps.personaId, q, 3), 300);
@@ -76,22 +82,49 @@ export class ChatOrchestrator {
 
   /**
    * Takes the foreground model. When a background dream holds it, request a
-   * yield and wait briefly instead of failing: the dreamer aborts between steps
-   * and releases the mutex, so chat loses no more than the current inference.
+   * yield, wait briefly, then abort the dream's in-flight generation: the
+   * dreamer aborts between steps and releases the mutex, so chat loses no more
+   * than the current inference.
+   *
+   * A Tier 2/3 dream swaps the engine to a background GGUF under the mutex. We
+   * must not call engine.stop() while that reload is in progress (the context
+   * is being released), and the reload legitimately outlasts the default 2s
+   * wait, so the deadline only starts once the swap has settled.
    */
   private async acquireForeground(waitMs: number): Promise<void> {
     const { mutex, engine } = this.deps;
-    if (mutex.acquireForeground()) return;
+    if (mutex.acquireForeground()) {
+      await this.ensureForegroundModel();
+      return;
+    }
 
     mutex.requestForeground();
+    // Do not stop() a context that is being released, and do not spend the
+    // wait budget on a background model reload: wait for the reload to settle,
+    // then (only if the dream has not yielded yet) abort the in-flight dream.
+    // The dreamer checks the pending request synchronously before each reload,
+    // so a reload cannot start between that check and its declaration.
+    await mutex.waitForBackgroundModelSwap();
     engine.stop().catch(() => undefined); // abort the dream's in-flight completion
     const deadline = Date.now() + waitMs;
     while (Date.now() < deadline) {
       await new Promise(resolve => setTimeout(resolve, 10));
-      if (mutex.acquireForeground()) return;
+      // A dream that yields right before restoring its foreground model leaves
+      // the background GGUF loaded; reload the foreground before chatting.
+      if (mutex.acquireForeground()) {
+        await this.ensureForegroundModel();
+        return;
+      }
+      if (mutex.backgroundModelSwapPending) await mutex.waitForBackgroundModelSwap();
     }
     mutex.clearForegroundRequest();
     throw new Error('Background extraction is active; retry shortly');
+  }
+
+  /** Restores the foreground model if a dream yielded before its restore. */
+  private async ensureForegroundModel(): Promise<void> {
+    const reloaded = await this.deps.ensureForegroundModel?.();
+    if (reloaded) this.invalidateKvWarm();
   }
 
   async send(text: string, opts: SendOptions = {}): Promise<SendResult> {

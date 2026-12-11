@@ -19,6 +19,8 @@ export class ResourceMutex {
   private phase: AppPhase = 'active';
   private backgroundSince: number | null = null;
   private foregroundRequested = false;
+  private engineReloads = 0;
+  private reloadWaiters: Array<() => void> = [];
 
   constructor(private now: () => number = Date.now) {}
 
@@ -26,9 +28,49 @@ export class ResourceMutex {
     return this.holder;
   }
 
-  /** True while a foreground request is waiting for background work to yield. */
+  /**
+   * True while a foreground request is waiting for background work to yield.
+   */
   get foregroundPending(): boolean {
     return this.foregroundRequested;
+  }
+
+  /** True while the background holder is reloading the engine (Tier 2/3 swap). */
+  get backgroundModelSwapPending(): boolean {
+    return this.engineReloads > 0;
+  }
+
+  /**
+   * Declares that the engine is about to be reloaded (unload/load a GGUF) and
+   * returns a callback to invoke once it has finished, successfully or not.
+   *
+   * llama.rn cannot safely `stopCompletion()` on a context that is being
+   * released, so `acquireForeground` waits for every declared reload to settle
+   * before calling `engine.stop()`, and does not count reload time against its
+   * wait budget. Declarations are refcounted: prepare and release each declare
+   * their own window. Tier 1 never calls this, so chat's fast path is unchanged.
+   */
+  beginEngineReload(): () => void {
+    this.engineReloads++;
+    let settled = false;
+    return () => {
+      if (settled) return;
+      settled = true;
+      this.engineReloads--;
+      if (this.engineReloads === 0) {
+        const waiters = this.reloadWaiters;
+        this.reloadWaiters = [];
+        for (const wake of waiters) wake();
+      }
+    };
+  }
+
+  /** Resolves once no background engine reload is in flight. */
+  waitForBackgroundModelSwap(): Promise<void> {
+    if (this.engineReloads === 0) return Promise.resolve();
+    return new Promise<void>(resolve => {
+      this.reloadWaiters.push(resolve);
+    });
   }
 
   setPhase(phase: AppPhase): void {
