@@ -1,6 +1,7 @@
-import { EMBEDDING_MODEL } from '../core/device/tiers';
+import { EMBEDDING_MODEL, type TierProfile } from '../core/device/tiers';
 import { EMBEDDING_DIM } from '../core/db/schema';
 import type { InferenceEngine } from '../core/inference/InferenceEngine';
+import { resolveEnginePaths } from './engineBinding';
 import { LlamaEngine } from './llamaEngine';
 import { localModelPath } from './modelManager';
 
@@ -139,4 +140,35 @@ export function createEmbedderFn(embedder: Embedder): (text: string) => Promise<
       return null;
     }
   };
+}
+
+/**
+ * Loads the embedding GGUF only when the active tier resolves it as installed.
+ *
+ * Shared by startup and by the download/delete rebind path so both apply the
+ * same policy: no file → null without touching native code; a load failure
+ * logs once and also resolves null (the caller keeps pure FTS). The caller owns
+ * the returned embedder and must release it with `disposeEmbedder`.
+ *
+ * `create` lets the AppContext inject its imported Embedder constructor so a
+ * test double at the module boundary is honoured instead of the class captured
+ * here (this function's own module reference would bypass a jest mock).
+ */
+export async function loadEmbedderIfPresent(
+  modelsDir: string,
+  installedFileNames: string[],
+  tier: TierProfile,
+  create: () => Embedder = () => new Embedder(),
+): Promise<Embedder | null> {
+  const file = resolveEnginePaths(installedFileNames, tier).embedding;
+  if (!file) return null;
+  const candidate = create();
+  if (await candidate.load(modelsDir)) return candidate;
+  await disposeEmbedder(candidate);
+  return null;
+}
+
+/** Releases an embedder's native context, swallowing teardown errors. */
+export async function disposeEmbedder(embedder: Embedder): Promise<void> {
+  await embedder.unload().catch(() => undefined);
 }

@@ -13,6 +13,7 @@ import { useApp, type AppRuntime } from '../src/ui/context/AppContext';
 import type { FactNode } from '../src/core/memory/factStore';
 import { ResourceMutex } from '../src/core/runtime/resourceMutex';
 import { TIERS } from '../src/core/device/tiers';
+import { ResourceMutex } from '../src/core/runtime/resourceMutex';
 
 jest.setTimeout(15000);
 
@@ -90,6 +91,7 @@ function runtime(overrides: Partial<AppRuntime> = {}): AppRuntime {
       requestForeground: () => undefined,
     } as unknown as ResourceMutex,
     downloadStates: {},
+    mutex: new ResourceMutex(),
     ...overrides,
   };
 }
