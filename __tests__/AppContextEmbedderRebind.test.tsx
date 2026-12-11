@@ -40,6 +40,8 @@ jest.mock('../src/platform/androidDevice', () => ({
     snapshotsDir: `${MODELS_DIR}/kv_snapshots`,
   })),
   getAndroidPowerState: jest.fn(async () => ({ charging: true, batteryLevel: 1 })),
+  // Matches the startup snapshot so the foreground RSS sampler reports no change.
+  getAndroidRssBytes: jest.fn(async () => mockRssBytes),
   subscribeTrimMemory: jest.fn(() => jest.fn()),
 }));
 

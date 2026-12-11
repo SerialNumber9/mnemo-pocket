@@ -13,7 +13,7 @@ import { DEFAULT_PERSONA_ID, PersonaStore, type Persona } from '../../core/memor
 import { TriggerStore } from '../../core/memory/triggerStore';
 import { ChatOrchestrator } from '../../core/orchestrator/chatOrchestrator';
 import { ResourceMutex } from '../../core/runtime/resourceMutex';
-import { getAndroidDeviceInfo, getAndroidPowerState, subscribeTrimMemory, type AndroidDeviceSnapshot } from '../../platform/androidDevice';
+import { getAndroidDeviceInfo, getAndroidPowerState, getAndroidRssBytes, subscribeTrimMemory, type AndroidDeviceSnapshot } from '../../platform/androidDevice';
 import {
   bindEngineModels,
   createBackgroundModelHooks,
@@ -27,6 +27,7 @@ import { LlamaEngine } from '../../platform/llamaEngine';
 import { nativeDownloadBridge } from '../../platform/modelDownloadBridge';
 import { ModelDownloadCoordinator, allDownloadableModels, type DownloadState } from '../../platform/modelDownload';
 import { openMemoryCore } from '../../platform/opSqliteDriver';
+import { RssSampler } from '../../platform/rssSampler';
 
 export interface AppRuntime {
   ready: boolean;
@@ -123,6 +124,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [persona]);
 
   const autoDreamRef = useRef<AutoDreamScheduler | null>(null);
+  // Refreshes `device.rssBytes` while the app is in the foreground. Created
+  // once the startup device snapshot exists; disposed with the provider.
+  const rssSamplerRef = useRef<RssSampler | null>(null);
+  // Latest AppState phase, so a sampler created while the app is already
+  // backgrounded starts paused instead of sampling in the background.
+  const appPhaseRef = useRef<string>('active');
 
   const recommendedTier = useMemo<DeviceTier>(
     () => (device ? profileDevice(device).tier : 2),
@@ -424,6 +431,27 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       deviceRef.current = dev;
       setDevice(dev);
 
+      // The startup snapshot's RSS is a one-time value; refresh it periodically
+      // so memoryHealthy and the hub's RSS row track models loading/unloading.
+      rssSamplerRef.current?.dispose();
+      const rssSampler = new RssSampler({
+        sample: getAndroidRssBytes,
+        onSample: bytes => {
+          setDevice(prev =>
+            // Same value → same state object, so a 60s tick with no change
+            // causes no re-render.
+            prev && prev.rssBytes !== bytes ? { ...prev, rssBytes: bytes } : prev,
+          );
+        },
+        logError: (message, error) => {
+          if (__DEV__) console.warn(message, error);
+        },
+      });
+      rssSamplerRef.current = rssSampler;
+      // `active` samples immediately; any other phase leaves the sampler idle
+      // until the AppState listener below brings it back.
+      rssSampler.handleAppState(appPhaseRef.current);
+
       const coordinator = new ModelDownloadCoordinator({
         bridge: nativeDownloadBridge,
         modelsDir: dev.modelsDir,
@@ -579,8 +607,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     })();
 
     const appSub = AppState.addEventListener('change', s => {
+      appPhaseRef.current = s;
       mutex.setPhase(s === 'active' ? 'active' : s === 'background' ? 'background' : 'inactive');
       autoDreamRef.current?.handleAppState(s);
+      rssSamplerRef.current?.handleAppState(s);
     });
     const trimUnsub = subscribeTrimMemory(() => {
       setMemoryWarning(true);
@@ -598,6 +628,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       trimUnsub();
       autoDreamRef.current?.dispose();
       autoDreamRef.current = null;
+      rssSamplerRef.current?.dispose();
+      rssSamplerRef.current = null;
       coordinatorRef.current?.dispose();
       coordinatorRef.current = null;
       orchestratorRef.current = null;

@@ -1,0 +1,247 @@
+/**
+ * AppContext RSS-refresh wiring.
+ *
+ * The startup device snapshot is a one-time value. This pins down that the
+ * provider keeps `device.rssBytes` fresh from `getAndroidRssBytes` on a 60s
+ * foreground cadence, that `memoryHealthy` follows it, that backgrounding
+ * stops sampling, and that unmounting disposes the sampler.
+ */
+import React from 'react';
+import ReactTestRenderer from 'react-test-renderer';
+import { AppState } from 'react-native';
+import { AppProvider, useApp, type AppRuntime } from '../src/ui/context/AppContext';
+import { rssBudgetBytes } from '../src/core/device/tiers';
+import type { SqlDriver } from '../src/core/db/SqlDriver';
+
+jest.setTimeout(15000);
+
+const GB = 1024 ** 3;
+const MODELS_DIR = '/data/user/0/com.mnemopocket/files/models';
+const INITIAL_RSS = 0.25 * GB;
+
+let mockRssSample: number | null = INITIAL_RSS;
+
+jest.mock('../src/platform/androidDevice', () => ({
+  getAndroidDeviceInfo: jest.fn(async () => ({
+    totalRamBytes: 6.8 * GB,
+    availRamBytes: 4 * GB,
+    rssBytes: INITIAL_RSS,
+    gpuAccel: true,
+    modelsDir: MODELS_DIR,
+    snapshotsDir: `${MODELS_DIR}/kv_snapshots`,
+  })),
+  getAndroidRssBytes: jest.fn(async () => mockRssSample),
+  getAndroidPowerState: jest.fn(async () => ({ charging: true, batteryLevel: 1 })),
+  subscribeTrimMemory: jest.fn(() => jest.fn()),
+}));
+
+jest.mock('../src/platform/modelDownloadBridge', () => ({
+  nativeDownloadBridge: {
+    prepareModelsDir: jest.fn(async () => MODELS_DIR),
+    listModels: jest.fn(async () => []),
+    download: jest.fn(async () => {
+      throw new Error('download must not start during startup');
+    }),
+    cancel: jest.fn(async () => false),
+    deleteModel: jest.fn(async () => false),
+    addListener: jest.fn(() => ({ remove: jest.fn() })),
+  },
+}));
+
+jest.mock('../src/platform/llamaEngine', () => ({
+  LlamaEngine: jest.fn().mockImplementation(() => ({
+    loaded: false,
+    load: jest.fn(async () => undefined),
+    unload: jest.fn(async () => undefined),
+    complete: jest.fn(async () => ({ text: '', promptTokens: 0, predictedTokens: 0, prefillTps: 0, decodeTps: 0 })),
+    stop: jest.fn(async () => undefined),
+    tokenize: jest.fn(async () => []),
+    saveSession: jest.fn(async () => 0),
+    loadSession: jest.fn(async () => ({ tokensLoaded: 0 })),
+    embed: jest.fn(async () => new Float32Array(512)),
+  })),
+}));
+
+const mockDriver: SqlDriver = {
+  async execute() {
+    return { rows: [], rowsAffected: 0 };
+  },
+  async transaction<T>(fn: (tx: SqlDriver) => Promise<T>): Promise<T> {
+    return fn(mockDriver);
+  },
+};
+
+jest.mock('../src/platform/opSqliteDriver', () => ({
+  openMemoryCore: jest.fn(async () => mockDriver),
+}));
+
+let runtime: AppRuntime | null = null;
+
+function Probe() {
+  runtime = useApp();
+  return null;
+}
+
+async function settle(): Promise<void> {
+  await ReactTestRenderer.act(async () => {
+    for (let i = 0; i < 30; i++) await Promise.resolve();
+  });
+}
+
+async function renderApp(): Promise<ReactTestRenderer.ReactTestRenderer> {
+  let tree!: ReactTestRenderer.ReactTestRenderer;
+  await ReactTestRenderer.act(async () => {
+    tree = ReactTestRenderer.create(
+      <AppProvider>
+        <Probe />
+      </AppProvider>,
+    );
+  });
+  await settle();
+  await settle();
+  return tree;
+}
+
+function emitAppState(state: string): void {
+  const addEventListener = AppState.addEventListener as unknown as jest.Mock;
+  expect(addEventListener).toHaveBeenCalled();
+  const [, handler] = addEventListener.mock.calls[0];
+  ReactTestRenderer.act(() => {
+    handler(state);
+  });
+}
+
+const { getAndroidRssBytes } = jest.requireMock('../src/platform/androidDevice') as {
+  getAndroidRssBytes: jest.Mock;
+};
+
+beforeEach(() => {
+  jest.useFakeTimers();
+  jest.clearAllMocks();
+  runtime = null;
+  mockRssSample = INITIAL_RSS;
+});
+
+afterEach(() => {
+  jest.useRealTimers();
+});
+
+it('samples once at startup, then refreshes device.rssBytes every 60s', async () => {
+  const tree = await renderApp();
+  expect(runtime!.device!.rssBytes).toBe(INITIAL_RSS);
+  // The sampler's immediate first sample matches the snapshot here.
+  expect(getAndroidRssBytes).toHaveBeenCalledTimes(1);
+
+  // 6.8 GB device → ~3.74 GB budget; 4 GB alone exceeds it.
+  const grown = 4 * GB;
+  mockRssSample = grown;
+  await ReactTestRenderer.act(async () => {
+    await jest.advanceTimersByTimeAsync(60_000);
+  });
+  expect(getAndroidRssBytes).toHaveBeenCalledTimes(2);
+  expect(runtime!.device!.rssBytes).toBe(grown);
+  // RSS alone over the 55% budget flips the health indicator.
+  expect(rssBudgetBytes(runtime!.device!)).toBeLessThan(grown);
+  expect(runtime!.memoryHealthy).toBe(false);
+
+  await ReactTestRenderer.act(async () => {
+    tree.unmount();
+  });
+});
+
+it('does not re-render when the sampled value is unchanged', async () => {
+  const probe = jest.fn();
+  function CountingProbe() {
+    runtime = useApp();
+    probe();
+    return null;
+  }
+  let tree!: ReactTestRenderer.ReactTestRenderer;
+  await ReactTestRenderer.act(async () => {
+    tree = ReactTestRenderer.create(
+      <AppProvider>
+        <CountingProbe />
+      </AppProvider>,
+    );
+  });
+  await settle();
+  await settle();
+
+  const renders = probe.mock.calls.length;
+  await ReactTestRenderer.act(async () => {
+    await jest.advanceTimersByTimeAsync(60_000);
+  });
+  expect(getAndroidRssBytes).toHaveBeenCalledTimes(2);
+  expect(probe.mock.calls.length).toBe(renders);
+
+  await ReactTestRenderer.act(async () => {
+    tree.unmount();
+  });
+});
+
+it('pauses while backgrounded and samples immediately on return', async () => {
+  const tree = await renderApp();
+  expect(getAndroidRssBytes).toHaveBeenCalledTimes(1);
+
+  emitAppState('background');
+  await ReactTestRenderer.act(async () => {
+    await jest.advanceTimersByTimeAsync(180_000);
+  });
+  expect(getAndroidRssBytes).toHaveBeenCalledTimes(1);
+
+  emitAppState('inactive');
+  await ReactTestRenderer.act(async () => {
+    await jest.advanceTimersByTimeAsync(180_000);
+  });
+  expect(getAndroidRssBytes).toHaveBeenCalledTimes(1);
+
+  mockRssSample = 1.5 * GB;
+  await ReactTestRenderer.act(async () => {
+    emitAppState('active');
+  });
+  await settle();
+  expect(getAndroidRssBytes).toHaveBeenCalledTimes(2);
+  expect(runtime!.device!.rssBytes).toBe(1.5 * GB);
+
+  // The periodic timer is re-armed after the foreground transition.
+  await ReactTestRenderer.act(async () => {
+    await jest.advanceTimersByTimeAsync(60_000);
+  });
+  expect(getAndroidRssBytes).toHaveBeenCalledTimes(3);
+
+  await ReactTestRenderer.act(async () => {
+    tree.unmount();
+  });
+});
+
+it('keeps the previous RSS when a sample is unavailable', async () => {
+  // The sampler logs every unavailable sample; keep the expected warn out of
+  // the test output.
+  const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+  const tree = await renderApp();
+  mockRssSample = null;
+  await ReactTestRenderer.act(async () => {
+    await jest.advanceTimersByTimeAsync(60_000);
+  });
+  expect(getAndroidRssBytes).toHaveBeenCalledTimes(2);
+  expect(runtime!.device!.rssBytes).toBe(INITIAL_RSS);
+  expect(runtime!.memoryHealthy).toBe(true);
+
+  await ReactTestRenderer.act(async () => {
+    tree.unmount();
+  });
+  warn.mockRestore();
+});
+
+it('stops sampling after unmount', async () => {
+  const tree = await renderApp();
+  expect(getAndroidRssBytes).toHaveBeenCalledTimes(1);
+
+  await ReactTestRenderer.act(async () => {
+    tree.unmount();
+  });
+  await ReactTestRenderer.act(async () => {
+    await jest.advanceTimersByTimeAsync(180_000);
+  });
+  expect(getAndroidRssBytes).toHaveBeenCalledTimes(1);
+});
