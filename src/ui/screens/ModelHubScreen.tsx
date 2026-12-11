@@ -1,16 +1,50 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
-import { TIERS, type DeviceTier } from '../../core/device/tiers';
+import { modelRepo, TIERS, type DeviceTier, type DownloadableModel } from '../../core/device/tiers';
 import { EMBEDDING_MODEL, hfDownloadUrl, runBenchmark, type BenchmarkResult } from '../../platform/modelManager';
+import {
+  allDownloadableModels,
+  progressRatio,
+  type DownloadState,
+} from '../../platform/modelDownload';
 import { useApp } from '../context/AppContext';
 
 const GB = 1024 ** 3;
 const MB = 1024 ** 2;
 
+function statusLabel(model: DownloadableModel, state: DownloadState | undefined, installed: boolean) {
+  if (state?.status === 'downloading') {
+    const pct = (progressRatio(state.receivedBytes, state.totalBytes) * 100).toFixed(0);
+    return `下载中 ${pct}% (${(state.receivedBytes / MB).toFixed(0)}/${(state.totalBytes / MB).toFixed(0)} MB)`;
+  }
+  if (state?.status === 'error') return `失败：${state.error ?? '未知错误'}`;
+  if (state?.status === 'cancelled') return '已取消（可重试，断点保留）';
+  if (installed || state?.status === 'done') return '已下载';
+  return '未下载';
+}
+
 export function ModelHubScreen() {
-  const { device, tier, recommendedTier, setTierOverride, engine, usingMockEngine } = useApp();
+  const { device, tier, recommendedTier, setTierOverride, engine, usingMockEngine, downloads, downloadStates } = useApp();
   const [bench, setBench] = useState<BenchmarkResult | null>(null);
   const [benching, setBenching] = useState(false);
+  const [, forceRender] = useState(0);
+
+  useEffect(() => {
+    if (!downloads) return;
+    return downloads.subscribe(() => forceRender(v => v + 1));
+  }, [downloads]);
+
+  const recommended = TIERS[recommendedTier];
+  const recommendedIds = new Set([
+    recommended.foreground.id,
+    recommended.background.id,
+    EMBEDDING_MODEL.id,
+  ]);
+  const candidates = allDownloadableModels().sort((a, b) => {
+    const ar = recommendedIds.has(a.id) ? 0 : 1;
+    const br = recommendedIds.has(b.id) ? 0 : 1;
+    return ar - br;
+  });
 
   const onBenchmark = async () => {
     setBenching(true);
@@ -33,7 +67,7 @@ export function ModelHubScreen() {
           GPU 加速 (Vulkan)：{device?.gpuAccel ? '支持' : '未启用'} · 推荐档位：Tier-{recommendedTier}
         </Text>
         <Text style={styles.meta}>
-          推理后端：{usingMockEngine ? 'Mock 演示模式（待下载 GGUF）' : 'llama.rn 本地推理'}
+          推理后端：{usingMockEngine ? 'Mock 演示模式（下载后自动切换真实模型）' : 'llama.rn 本地推理'}
         </Text>
       </View>
 
@@ -56,10 +90,55 @@ export function ModelHubScreen() {
       </View>
 
       <View style={styles.card}>
-        <Text style={styles.title}>模型权重清单 (Hugging Face)</Text>
-        <Text style={styles.item}>• 前台：{tier.foreground.file} (~{(tier.foreground.approxBytes / GB).toFixed(1)} GB)</Text>
-        <Text style={styles.url} numberOfLines={1}>{hfDownloadUrl(tier.foreground)}</Text>
-        <Text style={styles.item}>• 向量：{EMBEDDING_MODEL.file} (~{(EMBEDDING_MODEL.approxBytes / MB).toFixed(0)} MB)</Text>
+        <Text style={styles.title}>按需下载 GGUF（手动触发）</Text>
+        <Text style={styles.meta}>文件保存到应用私有 files/models；支持断点续传与取消。仅 Tier 3 推荐 4B，可自行选择。</Text>
+        {candidates.map(model => {
+          const state = downloadStates[model.id];
+          const installed = downloads?.isInstalled(model.file) ?? false;
+          const busy = state?.status === 'downloading';
+          const recommendedForTier = model.tiers.includes(recommendedTier);
+          return (
+            <View key={model.id} style={styles.modelRow}>
+              <Text style={styles.item}>
+                {model.label} {recommendedForTier ? '· 当前档位推荐' : '· 可选'} (~{(model.approxBytes / GB).toFixed(1)} GB)
+              </Text>
+              <Text style={styles.url} numberOfLines={1}>{hfDownloadUrl(model, modelRepo(model))}</Text>
+              <Text style={styles.meta}>{statusLabel(model, state, installed)}</Text>
+              <View style={styles.row}>
+                <TouchableOpacity
+                  disabled={!downloads || busy}
+                  onPress={() => { downloads?.start(model); }}
+                  style={styles.btn}
+                >
+                  <Text style={styles.btnText}>{busy ? '下载中…' : installed ? '重新下载' : '下载'}</Text>
+                </TouchableOpacity>
+                {busy && (
+                  <TouchableOpacity onPress={() => { downloads?.cancel(model.id); }} style={styles.btnSecondary}>
+                    <Text style={styles.btnText}>取消</Text>
+                  </TouchableOpacity>
+                )}
+                {installed && !busy && (
+                  <TouchableOpacity onPress={() => { downloads?.delete(model); }} style={styles.btnSecondary}>
+                    <Text style={styles.btnText}>删除</Text>
+                  </TouchableOpacity>
+                )}
+              </View>
+            </View>
+          );
+        })}
+      </View>
+
+      <View style={styles.card}>
+        <Text style={styles.title}>已下载模型</Text>
+        {(downloads?.installed ?? []).length === 0 ? (
+          <Text style={styles.meta}>暂无。下载后会自动在对话与后台记忆提炼中使用。</Text>
+        ) : (
+          (downloads?.installed ?? []).map(m => (
+            <Text key={m.fileName} style={styles.item}>
+              • {m.fileName} ({(m.size / MB).toFixed(0)} MB)
+            </Text>
+          ))
+        )}
       </View>
 
       <View style={styles.card}>
@@ -87,6 +166,9 @@ const styles = StyleSheet.create({
   tierRow: { padding: 10, borderRadius: 8, backgroundColor: '#14171d', gap: 2 },
   tierActive: { borderWidth: 1, borderColor: '#c4b5fd' },
   tierTitle: { color: '#e8c3ff', fontSize: 14, fontWeight: '600' },
-  btn: { backgroundColor: '#3a2f55', paddingVertical: 10, borderRadius: 8, alignItems: 'center', marginTop: 4 },
+  modelRow: { paddingVertical: 8, borderBottomWidth: 1, borderBottomColor: '#2a2e37', gap: 2 },
+  row: { flexDirection: 'row', gap: 8, marginTop: 4 },
+  btn: { backgroundColor: '#3a2f55', paddingVertical: 10, paddingHorizontal: 16, borderRadius: 8, alignItems: 'center' },
+  btnSecondary: { backgroundColor: '#333842', paddingVertical: 10, paddingHorizontal: 16, borderRadius: 8, alignItems: 'center' },
   btnText: { color: '#eee', fontSize: 14, fontWeight: '600' },
 });

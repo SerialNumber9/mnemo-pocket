@@ -10,6 +10,17 @@ export interface ModelSpec {
   id: string;
   file: string; // GGUF file name within the HF repo
   approxBytes: number;
+  /** Optional SHA-256 published by the upstream release; enables strong validation. */
+  sha256?: string;
+}
+
+export type ModelRole = 'foreground' | 'background' | 'embedding';
+
+export interface DownloadableModel extends ModelSpec {
+  role: ModelRole;
+  /** Device tiers for which this model is recommended; all models remain manual. */
+  tiers: DeviceTier[];
+  label: string;
 }
 
 export interface TierProfile {
@@ -23,14 +34,30 @@ export interface TierProfile {
 }
 
 export const HF_REPO = 'prithivMLmods/Qwen3.5-abliterated-MAX-AIO-GGUF';
+export const EMBEDDING_HF_REPO = 'BAAI/bge-small-zh-v1.5';
 const GB = 1024 ** 3;
 
-// TODO(M2): confirm exact GGUF filenames in the HF repo.
+// TODO(M2): confirm exact GGUF filenames in the HF repo; exact size is validated
+// from the server's Content-Length/Content-Range and sha256 when published.
 export const MODELS = {
   q08b: { id: 'qwen3.5-0.8b-q8_0', file: 'Qwen3.5-0.8B-Q8_0.gguf', approxBytes: 0.8 * GB },
   q2b: { id: 'qwen3.5-2b-q8_0', file: 'Qwen3.5-2B-Q8_0.gguf', approxBytes: 2.0 * GB },
   q4b: { id: 'qwen3.5-4b-q8_0', file: 'Qwen3.5-4B-Q8_0.gguf', approxBytes: 4.2 * GB },
 } satisfies Record<string, ModelSpec>;
+
+export const DOWNLOADABLE_MODELS: DownloadableModel[] = [
+  { ...MODELS.q08b, role: 'background', tiers: [1, 2, 3], label: 'Qwen3.5 0.8B Q8_0（后台/轻量）' },
+  { ...MODELS.q2b, role: 'foreground', tiers: [2, 3], label: 'Qwen3.5 2B Q8_0（前台）' },
+  { ...MODELS.q4b, role: 'foreground', tiers: [3], label: 'Qwen3.5 4B Q8_0（高性能可选）' },
+];
+
+export function modelsForTier(tier: DeviceTier): DownloadableModel[] {
+  return DOWNLOADABLE_MODELS.filter(m => m.tiers.includes(tier));
+}
+
+export function modelRepo(model: DownloadableModel): string {
+  return model.role === 'embedding' ? EMBEDDING_HF_REPO : HF_REPO;
+}
 
 export const TIERS: Record<DeviceTier, TierProfile> = {
   1: { tier: 1, foreground: MODELS.q08b, background: MODELS.q08b, sharedModel: true, nCtx: 3072, cacheType: 'q8_0' },
