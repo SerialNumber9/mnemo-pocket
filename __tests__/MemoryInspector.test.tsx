@@ -21,6 +21,13 @@ const mockRemove = jest.fn();
 jest.mock('../src/core/memory/episodicStore', () => ({
   EpisodicStore: jest.fn().mockImplementation(() => ({ list: mockList, remove: mockRemove })),
 }));
+// The screen also reaches the shared DB through getMemoryDb(); op-sqlite is a
+// native module with ESM output, so it must be mocked for the app project.
+jest.mock('@op-engineering/op-sqlite', () => ({
+  open: jest.fn(() => {
+    throw new Error('native op-sqlite unavailable in Jest');
+  }),
+}));
 
 const mockUseApp = jest.fn();
 jest.mock('../src/ui/context/AppContext', () => ({
