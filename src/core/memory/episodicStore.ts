@@ -87,8 +87,17 @@ export interface EpisodicMemory {
 const DEFAULT_LIST_LIMIT = 100;
 
 export class EpisodicStore {
+  /** True while the platform's sqlite-vec index may be used at all. */
+  private vecTableEnabled: boolean;
+  /** True while vectors are actually written/queried (table + embedder + no failure). */
   private vecUsable: boolean;
   private sourceChecked = false;
+  /** Mutable so a downloaded/deleted embedding model can be bound in place. */
+  private embedFn: Embedder | undefined;
+  /** Deduplicates concurrent source checks started by setEmbedder/add/recall. */
+  private initPromise: Promise<boolean> | null = null;
+  /** Provider the in-flight check belongs to; a rebind starts a fresh check. */
+  private initFor: Embedder | undefined;
 
   constructor(
     private db: SqlDriver,
@@ -103,6 +112,8 @@ export class EpisodicStore {
       log?: (message: string, error?: unknown) => void;
     } = { vec: false },
   ) {
+    this.vecTableEnabled = opts.vec;
+    this.embedFn = opts.embed;
     this.vecUsable = opts.vec && !!opts.embed;
   }
 
@@ -115,7 +126,39 @@ export class EpisodicStore {
   }
 
   private get vectorEnabled(): boolean {
-    return this.vecUsable && !!this.opts.embed;
+    return this.vecUsable && !!this.embedFn;
+  }
+
+  /**
+   * Binds (or clears) the embedding provider **in place**.
+   *
+   * AppContext owns exactly one EpisodicStore and hands it to the orchestrator
+   * and dreamer; downloading or deleting the embedding GGUF must therefore
+   * mutate this instance rather than replace it. Fields are swapped
+   * synchronously, so a recall already in flight sees either the old or the new
+   * provider, never a half-bound state. When enabling, the embedding source is
+   * re-checked (the index is cleared if a different model wrote it) before
+   * this resolves; until then `add`/`recall` also check lazily.
+   *
+   * Returns true when the vector leg is now active. A missing sqlite-vec table
+   * resolves false and leaves the store on pure FTS.
+   */
+  async setEmbedder(embed?: Embedder): Promise<boolean> {
+    this.embedFn = embed;
+    this.vecUsable = false;
+    this.sourceChecked = false;
+    if (!embed) return false;
+    return this.initVectorIndex();
+  }
+
+  /**
+   * Stops using vectors immediately. Synchronous by design: callers disable
+   * first and only then release the embedding engine, so no query can reach a
+   * context that is being unloaded.
+   */
+  disableVectors(): void {
+    this.embedFn = undefined;
+    this.vecUsable = false;
   }
 
   /**
@@ -124,7 +167,27 @@ export class EpisodicStore {
    * call cannot silently write into a missing or mismatched vec table.
    */
   async initVectorIndex(): Promise<boolean> {
-    if (!this.opts.vec) return false;
+    if (!this.vecTableEnabled) return false;
+    // A check started for a provider that has since been swapped out must not
+    // be shared: its result describes a different binding.
+    if (this.initPromise && this.initFor === this.embedFn) return this.initPromise;
+    const forEmbed = this.embedFn;
+    const run = this.runInitVectorIndex().finally(() => {
+      if (this.initPromise === run) {
+        this.initPromise = null;
+        this.initFor = undefined;
+      }
+    });
+    this.initPromise = run;
+    this.initFor = forEmbed;
+    return run;
+  }
+
+  private async runInitVectorIndex(): Promise<boolean> {
+    // The fields are read at start and the result is only applied when the
+    // binding has not changed meanwhile: a disableVectors/setEmbedder landing
+    // while ensureEmbeddingSource awaits must not resurrect a stale provider.
+    const embedAtStart = this.embedFn;
     try {
       const res = await ensureEmbeddingSource(
         this.db,
@@ -132,16 +195,20 @@ export class EpisodicStore {
         this.opts.embeddingDim ?? EMBEDDING_DIM,
         this.now,
       );
+      if (this.embedFn !== embedAtStart) return this.vectorEnabled;
       this.sourceChecked = true;
       if (res.action === 'no_vec_table') {
         // sqlite-vec is unavailable (Node tests / unsupported build): behave
         // exactly like vec: false rather than writing into a missing table.
+        // Stays off for the life of this store; rebinding cannot fix the build.
+        this.vecTableEnabled = false;
         this.vecUsable = false;
         return false;
       }
-      this.vecUsable = !!this.opts.embed;
+      this.vecUsable = !!this.embedFn;
       return this.vecUsable;
     } catch (e) {
+      if (this.embedFn !== embedAtStart) return this.vectorEnabled;
       this.log('EpisodicStore: vector index unavailable; using FTS only', e);
       this.vecUsable = false;
       this.sourceChecked = true;
@@ -150,9 +217,18 @@ export class EpisodicStore {
   }
 
   async add(personaId: string, m: EpisodicInput): Promise<string> {
-    if (this.opts.vec && !this.sourceChecked) await this.initVectorIndex();
+    if (this.vecTableEnabled && this.embedFn && !this.sourceChecked) await this.initVectorIndex();
     const id = newId();
-    const embedding = this.vectorEnabled && this.opts.embed ? await this.opts.embed(m.capsule) : null;
+    let embedding: Float32Array | null = null;
+    if (this.vectorEnabled && this.embedFn) {
+      try {
+        embedding = await this.embedFn(m.capsule);
+      } catch (e) {
+        // An embed landing on an engine that is being swapped out (or failing
+        // transiently) must not lose the memory: store the row without a vector.
+        this.log('EpisodicStore: embedding failed; storing without a vector', e);
+      }
+    }
     await this.db.transaction(async tx => {
       await tx.execute(
         `INSERT INTO episodic_memories (id, persona_id, capsule_text, raw_snippet, importance, decay_half_life_days, occurred_at)
@@ -241,11 +317,16 @@ export class EpisodicStore {
       }
     }
 
-    if (this.opts.vec && !this.sourceChecked) await this.initVectorIndex();
+    if (this.vecTableEnabled && this.embedFn && !this.sourceChecked) await this.initVectorIndex();
 
-    if (this.vectorEnabled && this.opts.embed) {
+    // Snapshot the provider: a rebind landing mid-recall swaps the field, and
+    // using a stale-but-consistent callback is fine (createEmbedderFn returns
+    // null for an unloaded engine), but dereferencing a cleared field is not.
+    const embed = this.vectorEnabled ? this.embedFn : undefined;
+
+    if (embed) {
       try {
-        const qv = await this.opts.embed(query);
+        const qv = await embed(query);
         if (qv && qv.length > 0) {
           // vec0 KNN cannot pre-filter by persona; over-fetch and filter in the join.
           const vec = await this.db.execute(

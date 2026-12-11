@@ -12,6 +12,7 @@ import { MemoryInspectorScreen } from '../src/ui/screens/MemoryInspectorScreen';
 import { useApp, type AppRuntime } from '../src/ui/context/AppContext';
 import type { FactNode } from '../src/core/memory/factStore';
 import { TIERS } from '../src/core/device/tiers';
+import { ResourceMutex } from '../src/core/runtime/resourceMutex';
 
 jest.setTimeout(15000);
 
@@ -82,6 +83,7 @@ function runtime(overrides: Partial<AppRuntime> = {}): AppRuntime {
     runDreamNow: async () => null,
     downloads: null,
     downloadStates: {},
+    mutex: new ResourceMutex(),
     ...overrides,
   };
 }

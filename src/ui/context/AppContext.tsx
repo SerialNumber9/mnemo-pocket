@@ -22,10 +22,10 @@ import {
   type EngineBindingOptions,
   type EngineModelPaths,
 } from '../../platform/engineBinding';
-import { createEmbedderFn, Embedder } from '../../platform/embedder';
+import { createEmbedderFn, disposeEmbedder, Embedder, loadEmbedderIfPresent } from '../../platform/embedder';
 import { LlamaEngine } from '../../platform/llamaEngine';
 import { nativeDownloadBridge } from '../../platform/modelDownloadBridge';
-import { ModelDownloadCoordinator, type DownloadState } from '../../platform/modelDownload';
+import { ModelDownloadCoordinator, allDownloadableModels, type DownloadState } from '../../platform/modelDownload';
 import { openMemoryCore } from '../../platform/opSqliteDriver';
 
 export interface AppRuntime {
@@ -97,6 +97,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   // per tier, so a tier change must reload even when the file is the same.
   const loadedTierRef = useRef<DeviceTier | null>(null);
   const embedderRef = useRef<Embedder | null>(null);
+  // File name of the loaded embedding GGUF (null while none is loaded) and the
+  // EpisodicStore bound at init, so the rebind path can swap vectors in place.
+  const embedderFileRef = useRef<string | null>(null);
+  const episodicRef = useRef<EpisodicStore | null>(null);
+  // Serialises embedding rebinds: two download events can land while the first
+  // native load is still in flight, and interleaving them could unload a
+  // context the second rebind is about to hand to the store.
+  const embeddingRebindRef = useRef<Promise<void>>(Promise.resolve());
   const [stores, setStores] = useState<{
     personas: PersonaStore;
     messages: MessageStore;
@@ -242,6 +250,88 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [engine, mockEngine, realEngine, mutex, rebuildBackgroundHooks]);
 
   /**
+   * Rebinds the hybrid-recall embedder to the installed model set, in place.
+   *
+   * The EpisodicStore instance never changes: orchestrator and dreamer hold it,
+   * so `setEmbedder`/`disableVectors` swap the provider inside it. Ordering is
+   * deliberate — on removal the store stops using vectors *before* the native
+   * context is released, so a recall that lands mid-unload cannot reach a
+   * context being torn down (and `createEmbedderFn` returns null if one does).
+   *
+   * Embedding work does not touch the chat engine, so it deliberately does not
+   * take the foreground mutex: a chat or dream in flight keeps running while a
+   * 26 MB model loads on the CPU. Calls are serialised so two download events
+   * in quick succession cannot interleave loads/unloads.
+   */
+  const rebindEmbedder = useCallback(
+    (installedFileNames: string[]): Promise<void> => {
+      const run = async (): Promise<void> => {
+        const dev = deviceRef.current;
+        const episodic = episodicRef.current;
+        if (!dev || !episodic) return;
+        const tierId = tierOverrideRef.current ?? profileDevice(dev).tier;
+        const nextFile = resolveEnginePaths(installedFileNames, TIERS[tierId]).embedding;
+        if (nextFile === embedderFileRef.current) return;
+        // Same file name with a new version cannot be told apart from the
+        // install list (no hash/version there), so content changes surface as
+        // remove-then-add events and take the full reload path below.
+
+        // Detach vectors first, then release native: a recall that lands during
+        // the unload sees a store with no provider and stays on FTS.
+        episodic.disableVectors();
+        const old = embedderRef.current;
+        embedderRef.current = null;
+        embedderFileRef.current = null;
+        if (mountedRef.current) setEmbedderRssBytes(0);
+        if (old) await disposeEmbedder(old);
+
+        // From present to absent: done (pure FTS from here on).
+        if (!nextFile) return;
+
+        // From absent to present, or a different file: load, probe once, bind.
+        const candidate = await loadEmbedderIfPresent(
+          dev.modelsDir,
+          installedFileNames,
+          TIERS[tierId],
+          () => new Embedder(),
+        );
+        if (!candidate) return;
+        if (!mountedRef.current) {
+          await disposeEmbedder(candidate);
+          return;
+        }
+        // Probe once: a 512-column vec0 table cannot hold another model's
+        // vectors, and failing here keeps a bad model from silently writing
+        // nothing on every add.
+        try {
+          await candidate.embed('记忆检索');
+        } catch {
+          // Dimension mismatch is logged and permanently rejects the embedder;
+          // transient engine errors keep vec enabled for a later query.
+        }
+        if (candidate.dimensionRejected) {
+          await disposeEmbedder(candidate);
+          return;
+        }
+        const vecReady = await episodic.setEmbedder(createEmbedderFn(candidate));
+        if (!vecReady) {
+          episodic.disableVectors();
+          await disposeEmbedder(candidate);
+          return;
+        }
+        embedderRef.current = candidate;
+        embedderFileRef.current = nextFile;
+        if (mountedRef.current) setEmbedderRssBytes(EMBEDDER_RSS_BYTES);
+      };
+      const next = embeddingRebindRef.current.then(run, run);
+      // Keep the chain alive after a rejected run so later events still apply.
+      embeddingRebindRef.current = next.catch(() => undefined);
+      return embeddingRebindRef.current;
+    },
+    [],
+  );
+
+  /**
    * Reacts to the installed model set changing (a download completed or a model
    * was deleted). Rebinding goes through the same mutex-protected path as a
    * manual tier switch, so an in-flight chat or dream makes the rebind a no-op
@@ -256,6 +346,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const paths = resolveEnginePaths(installedFileNames, tierProfile);
       const sig = bindingSignature(tierId, paths);
       const loadedForeground = loadedForegroundRef.current;
+
+      // The embedding slot is independent of the foreground/background binding:
+      // its own signature check inside rebindEmbedder keeps duplicate events
+      // from re-loading it, and it is always evaluated before the foreground
+      // early-returns below so a deleted bge is released even when the chat
+      // model's binding signature is unchanged.
+      await rebindEmbedder(installedFileNames);
 
       // The engine is running a file that no longer exists: fall back to the
       // mock immediately, drop the hooks so background extraction cannot swap
@@ -314,7 +411,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
       await applyTierBinding(tierId);
     },
-    [applyTierBinding, engine, mockEngine, realEngine, mutex, rebuildBackgroundHooks],
+    [applyTierBinding, engine, mockEngine, realEngine, mutex, rebuildBackgroundHooks, rebindEmbedder],
   );
 
   useEffect(() => {
@@ -331,6 +428,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         bridge: nativeDownloadBridge,
         modelsDir: dev.modelsDir,
         tier: profileDevice(dev).tier,
+        // The hub offers every downloadable model (including bge) regardless of
+        // tier; without this the coordinator's start() would reject the
+        // embedding model as "not for this tier" and the download-triggered
+        // embedder rebind could never fire.
+        downloadableModels: allDownloadableModels(),
       });
       if (!alive) { coordinator.dispose(); return; }
       coordinatorRef.current = coordinator;
@@ -365,57 +467,53 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         // absent or fails to load, vec stays false and recall is pure FTS.
         // model-rebind moved path resolution into applyTierBinding/handleModelSetChange,
         // so init resolves the embedding slot here from the refreshed install list.
-        let embedder: Embedder | null = null;
-        const initEmbeddingFile = resolveEnginePaths(
-          coordinator.installed.map(m => m.fileName),
-          TIERS[tierOverrideRef.current ?? profileDevice(dev).tier],
-        ).embedding;
-        if (initEmbeddingFile) {
-          const candidate = new Embedder();
-          const loaded = await candidate.load(dev.modelsDir);
-          if (!alive) {
-            await candidate.unload().catch(() => undefined);
-            return;
-          }
-          if (loaded) {
-            embedder = candidate;
-          } else {
-            await candidate.unload().catch(() => undefined);
-          }
+        const initTierId = tierOverrideRef.current ?? profileDevice(dev).tier;
+        const initInstalled = coordinator.installed.map(m => m.fileName);
+        let embedder = await loadEmbedderIfPresent(dev.modelsDir, initInstalled, TIERS[initTierId], () => new Embedder());
+        if (!alive) {
+          if (embedder) await disposeEmbedder(embedder);
+          return;
         }
 
         const personas = new PersonaStore(db);
         const msgStore = new MessageStore(db);
         const facts = new FactStore(db);
-        let episodic = new EpisodicStore(
-          db,
-          embedder ? { vec: true, embed: createEmbedderFn(embedder) } : { vec: false },
-        );
-        // Records the embedding source and clears vectors from a previous
-        // model. A missing sqlite-vec table also resolves false.
-        let vecReady = embedder ? await episodic.initVectorIndex() : false;
-        if (embedder && vecReady) {
-          // First-embed check: the vec0 table has 512 columns, so a model with
-          // a different hidden size can never be indexed. Probe once at startup
-          // and drop the whole vector leg instead of failing on the first add.
-          try {
-            await embedder.embed('记忆检索');
-          } catch {
-            // Dimension mismatch is logged (and the embedder marked unusable)
-            // by the Embedder itself; transient engine errors keep vec enabled
-            // so a later query can still succeed.
+        // Always constructed with vec capability: sqlite-vec is a property of the
+        // build, not of the installed GGUF, and `setEmbedder`/`disableVectors`
+        // rebind the provider in place when the model is downloaded or deleted.
+        // With no embedder bound this behaves exactly like vec: false (pure FTS).
+        const episodic = new EpisodicStore(db, { vec: true });
+        // Records the embedding source (clearing vectors from a previous model)
+        // and probes the vector dimension once; a missing sqlite-vec table also
+        // resolves false.
+        let vecReady = false;
+        if (embedder) {
+          vecReady = await episodic.setEmbedder(createEmbedderFn(embedder));
+          if (vecReady) {
+            // First-embed check: the vec0 table has 512 columns, so a model with
+            // a different hidden size can never be indexed. Probe once at startup
+            // and drop the whole vector leg instead of failing on the first add.
+            try {
+              await embedder.embed('记忆检索');
+            } catch {
+              // Dimension mismatch is logged (and the embedder marked unusable)
+              // by the Embedder itself; transient engine errors keep vec enabled
+              // so a later query can still succeed.
+            }
+            if (embedder.dimensionRejected) vecReady = false;
           }
-          if (embedder.dimensionRejected) vecReady = false;
+          if (!vecReady) {
+            // No usable vector index: release the ~100 MB embedder and behave
+            // exactly like vec: false (pure FTS) without surfacing an error.
+            episodic.disableVectors();
+            await disposeEmbedder(embedder);
+            embedder = null;
+          }
         }
-        if (embedder && !vecReady) {
-          // No usable vector index: release the ~100 MB embedder and behave
-          // exactly like vec: false (pure FTS) without surfacing an error.
-          await embedder.unload().catch(() => undefined);
-          embedder = null;
-          episodic = new EpisodicStore(db, { vec: false });
-        }
+        episodicRef.current = episodic;
         if (embedder) {
           embedderRef.current = embedder;
+          embedderFileRef.current = resolveEnginePaths(initInstalled, TIERS[initTierId]).embedding;
           if (alive) setEmbedderRssBytes(EMBEDDER_RSS_BYTES);
         }
         const triggers = new TriggerStore(db);
