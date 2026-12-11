@@ -90,6 +90,10 @@ export function ChatScreen() {
     if (!r) return;
     if (r.skippedReason === 'no_messages') {
       Alert.alert('记忆整理', '暂无未处理的新对话。');
+    } else if (r.skippedReason === 'preempted') {
+      Alert.alert('记忆整理', '对话优先，本次整理已让出模型，稍后会自动重试。');
+    } else if (r.skippedReason === 'mutex_denied') {
+      Alert.alert('记忆整理', '当前有其他任务占用模型，请稍后再试。');
     } else {
       Alert.alert('记忆整理完成', `处理 ${r.processedMessages} 条消息，提取 ${r.facts.length} 条事实。`);
     }

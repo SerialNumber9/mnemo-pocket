@@ -10,6 +10,8 @@ import { Prefetcher } from './prefetcher';
 export interface SendOptions {
   onToken?: (partial: string, delta: string) => void;
   ambient?: { timeOfDay: string; weatherOrActivity?: string };
+  /** Maximum time to wait for a background dream to yield. Defaults to 2s. */
+  waitForBackgroundMs?: number;
 }
 
 export interface SendResult {
@@ -19,6 +21,8 @@ export interface SendResult {
   ttftMs: number;
   decodeTps: number;
 }
+
+const DEFAULT_FOREGROUND_WAIT_MS = 2000;
 
 function defaultTimeOfDay(now = new Date()): string {
   const h = now.getHours();
@@ -61,36 +65,50 @@ export class ChatOrchestrator {
     this.prefetcher.onInput(text);
   }
 
+  /**
+   * Takes the foreground model. When a background dream holds it, request a
+   * yield and wait briefly instead of failing: the dreamer aborts between steps
+   * and releases the mutex, so chat loses no more than the current inference.
+   */
+  private async acquireForeground(waitMs: number): Promise<void> {
+    const { mutex, engine } = this.deps;
+    if (mutex.acquireForeground()) return;
+
+    mutex.requestForeground();
+    engine.stop().catch(() => undefined); // abort the dream's in-flight completion
+    const deadline = Date.now() + waitMs;
+    while (Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+      if (mutex.acquireForeground()) return;
+    }
+    mutex.clearForegroundRequest();
+    throw new Error('Background extraction is active; retry shortly');
+  }
+
   async send(text: string, opts: SendOptions = {}): Promise<SendResult> {
     const clean = text.trim();
     if (!clean) throw new Error('Empty message');
-    if (!this.deps.mutex.acquireForeground()) {
-      throw new Error('Background extraction is active; retry shortly');
-    }
+    await this.acquireForeground(opts.waitForBackgroundMs ?? DEFAULT_FOREGROUND_WAIT_MS);
 
     const userMsg = await this.deps.messages.append(this.deps.personaId, 'user', clean);
     try {
       return await this.generateReply(userMsg, opts);
-    } catch (e) {
+    } finally {
       this.deps.mutex.releaseForeground();
-      throw e;
     }
   }
 
   /** Regenerates the assistant reply for the latest user message. */
   async regenerate(assistantMsgId: string, opts: SendOptions = {}): Promise<SendResult> {
-    await this.deps.messages.remove(assistantMsgId);
-    const recent = await this.deps.messages.recent(this.deps.personaId, 20);
-    const lastUser = [...recent].reverse().find(m => m.role === 'user');
-    if (!lastUser) throw new Error('No user message to regenerate from');
-    if (!this.deps.mutex.acquireForeground()) {
-      throw new Error('Background extraction is active; retry shortly');
-    }
+    await this.acquireForeground(opts.waitForBackgroundMs ?? DEFAULT_FOREGROUND_WAIT_MS);
     try {
+      await this.deps.messages.remove(assistantMsgId);
+      const recent = await this.deps.messages.recent(this.deps.personaId, 20);
+      const lastUser = [...recent].reverse().find(m => m.role === 'user');
+      if (!lastUser) throw new Error('No user message to regenerate from');
       return await this.generateReply(lastUser, opts);
-    } catch (e) {
+    } finally {
       this.deps.mutex.releaseForeground();
-      throw e;
     }
   }
 

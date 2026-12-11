@@ -18,11 +18,17 @@ export class ResourceMutex {
   private holder: Holder = 'none';
   private phase: AppPhase = 'active';
   private backgroundSince: number | null = null;
+  private foregroundRequested = false;
 
   constructor(private now: () => number = Date.now) {}
 
   get current(): Holder {
     return this.holder;
+  }
+
+  /** True while a foreground request is waiting for background work to yield. */
+  get foregroundPending(): boolean {
+    return this.foregroundRequested;
   }
 
   setPhase(phase: AppPhase): void {
@@ -31,9 +37,23 @@ export class ResourceMutex {
     else this.backgroundSince = null;
   }
 
+  /**
+   * Signals that chat needs the model. Background work checks this between
+   * steps and aborts, so a manual/forced dream cannot block a chat message.
+   */
+  requestForeground(): void {
+    this.foregroundRequested = true;
+  }
+
+  /** Gives up a foreground request that timed out, re-enabling background work. */
+  clearForegroundRequest(): void {
+    this.foregroundRequested = false;
+  }
+
   acquireForeground(): boolean {
     if (this.holder === 'background') return false; // caller must await releaseBackground / cancel
     this.holder = 'foreground';
+    this.foregroundRequested = false;
     return true;
   }
 
