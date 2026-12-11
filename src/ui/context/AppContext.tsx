@@ -48,16 +48,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [validFacts, setValidFacts] = useState<FactNode[]>([]);
   const [device, setDevice] = useState<AndroidDeviceSnapshot | null>(null);
-  const [tierOverride, setTierOverride] = useState<DeviceTier | null>(null);
+  const [tierOverride, setTierOverrideState] = useState<DeviceTier | null>(null);
   const [memoryWarning, setMemoryWarning] = useState(false);
   const [downloads, setDownloads] = useState<ModelDownloadCoordinator | null>(null);
   const [downloadStates, setDownloadStates] = useState<Record<string, DownloadState>>({});
   const [useRealEngine, setUseRealEngine] = useState(false);
+  const mountedRef = useRef(true);
+  const bindGeneration = useRef(0);
 
   const mockEngine = useMemo(() => new MockInferenceEngine(), []);
   const realEngine = useMemo(() => new LlamaEngine(), []);
   const engine = useMemo<SwitchingInferenceEngine>(() => new SwitchingInferenceEngine(mockEngine), [mockEngine]);
   const mutex = useMemo(() => new ResourceMutex(), []);
+  // Tier is read inside the one-shot init effect through a ref so changing it
+  // never tears down the DB, coordinator, stores, orchestrator, or dreamer.
+  const tierOverrideRef = useRef<DeviceTier | null>(null);
+  const deviceRef = useRef<AndroidDeviceSnapshot | null>(null);
+  const coordinatorRef = useRef<ModelDownloadCoordinator | null>(null);
+  const orchestratorRef = useRef<ChatOrchestrator | null>(null);
   const [stores, setStores] = useState<{
     personas: PersonaStore;
     messages: MessageStore;
@@ -95,46 +103,83 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setValidFacts(vf);
   }, [stores]);
 
+  /**
+   * Resolves GGUF paths for the active tier and hot-swaps the real engine when a
+   * matching download exists. Deliberately touches only engine/tier state: the
+   * DB, stores, orchestrator, and download coordinator stay untouched so a tier
+   * change never reopens memory core or rebuilds the coordinator.
+   */
+  const applyTierBinding = useCallback(async (override: DeviceTier | null): Promise<void> => {
+    const dev = deviceRef.current;
+    const coordinator = coordinatorRef.current;
+    const tierId = override ?? (dev ? profileDevice(dev).tier : null);
+    if (!dev || !coordinator || tierId === null) return;
+    // Never swap the model under an active chat or background extraction; the
+    // next explicit tier switch retries with current state.
+    if (!mutex.acquireForeground()) return;
+    const generation = ++bindGeneration.current;
+    try {
+      const tierProfile = TIERS[tierId];
+      const paths = resolveEnginePaths(
+        coordinator.installed.map(m => m.fileName),
+        tierProfile,
+      );
+      if (!paths.foreground) {
+        // Tier whose model is not downloaded: fall back to the mock rather than
+        // leaving a stale real model bound to a different tier's n_ctx.
+        engine.setTarget(mockEngine);
+        setUseRealEngine(false);
+        return;
+      }
+      try {
+        await bindEngineModels(realEngine, paths, dev.modelsDir, {
+          ...paths,
+          gpu: dev.gpuAccel,
+          tier: tierProfile,
+          deviceTier: tierId,
+        });
+        if (!mountedRef.current || generation !== bindGeneration.current) return;
+        engine.setTarget(realEngine);
+        // Reloading the model dropped the engine's KV cache; clear the
+        // orchestrator's warm marker so the next reply re-loads the snapshot.
+        orchestratorRef.current?.invalidateKvWarm();
+        setUseRealEngine(true);
+      } catch {
+        // A failed load leaves the real engine unloaded; use the mock instead.
+        if (!mountedRef.current || generation !== bindGeneration.current) return;
+        engine.setTarget(mockEngine);
+        setUseRealEngine(false);
+      }
+    } finally {
+      mutex.releaseForeground();
+    }
+  }, [engine, mockEngine, realEngine, mutex]);
+
   useEffect(() => {
+    mountedRef.current = true;
     let alive = true;
-    let coordinator: ModelDownloadCoordinator | null = null;
     (async () => {
       const dev = await getAndroidDeviceInfo();
       if (!alive) return;
+      deviceRef.current = dev;
       setDevice(dev);
 
-      coordinator = new ModelDownloadCoordinator({
+      const coordinator = new ModelDownloadCoordinator({
         bridge: nativeDownloadBridge,
         modelsDir: dev.modelsDir,
         tier: profileDevice(dev).tier,
       });
       if (!alive) { coordinator.dispose(); return; }
+      coordinatorRef.current = coordinator;
       setDownloads(coordinator);
       const unsubscribe = coordinator.subscribe(() => {
-        setDownloadStates({ ...coordinator!.statesById });
+        setDownloadStates({ ...coordinator.statesById });
       });
       await coordinator.refresh().catch(() => undefined);
+      if (!alive) { unsubscribe(); return; }
 
-      const paths = resolveEnginePaths(
-        coordinator.installed.map(m => m.fileName),
-        TIERS[tierOverride ?? profileDevice(dev).tier],
-      );
-      if (paths.foreground && mutex.acquireForeground()) {
-        try {
-          await bindEngineModels(realEngine, paths, dev.modelsDir, {
-            ...paths,
-            gpu: dev.gpuAccel,
-            tier: TIERS[tierOverride ?? profileDevice(dev).tier],
-            deviceTier: tierOverride ?? profileDevice(dev).tier,
-          });
-          engine.setTarget(realEngine);
-          if (alive) setUseRealEngine(true);
-        } catch {
-          // Keep the mock engine when a downloaded file is missing or unusable.
-        } finally {
-          mutex.releaseForeground();
-        }
-      }
+      // Bind the initially recommended/overridden tier's model, if installed.
+      await applyTierBinding(tierOverrideRef.current);
 
       try {
         const db = await openMemoryCore();
@@ -183,6 +228,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             if (__DEV__) console.warn(message, error);
           },
         });
+        orchestratorRef.current = orchestrator;
         setStores({ personas, messages: msgStore, facts, episodic, triggers, dreamer, orchestrator });
       } catch {
         // Fallback for non-native environments (e.g. Jest render test)
@@ -205,15 +251,30 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
     return () => {
       alive = false;
+      mountedRef.current = false;
       appSub.remove();
       trimUnsub();
       autoDreamRef.current?.dispose();
       autoDreamRef.current = null;
-      coordinator?.dispose();
+      coordinatorRef.current?.dispose();
+      coordinatorRef.current = null;
+      orchestratorRef.current = null;
       engine.setTarget(mockEngine);
       realEngine.unload().catch(() => undefined);
     };
-  }, [engine, mockEngine, realEngine, mutex, tierOverride]);
+  }, [applyTierBinding, engine, mockEngine, realEngine, mutex]);
+
+  // Changing the tier only updates tier-derived state and re-resolves engine
+  // paths; it never re-runs initialization (no DB reopen, no store rebuild).
+  useEffect(() => {
+    if (!deviceRef.current) return;
+    applyTierBinding(tierOverride).catch(() => undefined);
+  }, [tierOverride, applyTierBinding]);
+
+  const setTierOverride = useCallback((t: DeviceTier) => {
+    tierOverrideRef.current = t;
+    setTierOverrideState(t);
+  }, []);
 
   useEffect(() => {
     if (stores) refreshState();

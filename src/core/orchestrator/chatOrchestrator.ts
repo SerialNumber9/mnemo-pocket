@@ -66,6 +66,15 @@ export class ChatOrchestrator {
   }
 
   /**
+   * Mark the loaded KV state as no longer matching the warm persona. The engine
+   * was (re)loaded with a different model or tier, so cached KV is gone and the
+   * next generation must re-load the persona's Zone A snapshot, if any.
+   */
+  invalidateKvWarm(): void {
+    this.kvWarmPersonaId = null;
+  }
+
+  /**
    * Takes the foreground model. When a background dream holds it, request a
    * yield and wait briefly instead of failing: the dreamer aborts between steps
    * and releases the mutex, so chat loses no more than the current inference.
