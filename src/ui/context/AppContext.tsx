@@ -64,6 +64,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const tierOverrideRef = useRef<DeviceTier | null>(null);
   const deviceRef = useRef<AndroidDeviceSnapshot | null>(null);
   const coordinatorRef = useRef<ModelDownloadCoordinator | null>(null);
+  const orchestratorRef = useRef<ChatOrchestrator | null>(null);
   const [stores, setStores] = useState<{
     personas: PersonaStore;
     messages: MessageStore;
@@ -129,6 +130,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         });
         if (!mountedRef.current || generation !== bindGeneration.current) return;
         engine.setTarget(realEngine);
+        // Reloading the model dropped the engine's KV cache; clear the
+        // orchestrator's warm marker so the next reply re-loads the snapshot.
+        orchestratorRef.current?.invalidateKvWarm();
         setUseRealEngine(true);
       } catch {
         // A failed load leaves the real engine unloaded; use the mock instead.
@@ -199,6 +203,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           mutex,
         });
         if (!alive) return;
+        orchestratorRef.current = orchestrator;
         setStores({ personas, messages: msgStore, facts, episodic, triggers, dreamer, orchestrator });
       } catch {
         // Fallback for non-native environments (e.g. Jest render test)
@@ -224,6 +229,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       trimUnsub();
       coordinatorRef.current?.dispose();
       coordinatorRef.current = null;
+      orchestratorRef.current = null;
       engine.setTarget(mockEngine);
       realEngine.unload().catch(() => undefined);
     };

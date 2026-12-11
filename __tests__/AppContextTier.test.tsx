@@ -14,10 +14,15 @@
 import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
 import { AppProvider, useApp, type AppRuntime } from '../src/ui/context/AppContext';
+import { ChatOrchestrator } from '../src/core/orchestrator/chatOrchestrator';
 import type { DeviceTier } from '../src/core/device/tiers';
 import type { SqlDriver } from '../src/core/db/SqlDriver';
 
 const MODELS_DIR = '/data/user/0/com.mnemopocket/files/models';
+
+// Overridable per test: a non-empty list makes the tier binding load the real
+// (mocked) engine instead of falling back to the mock engine.
+let mockInstalledModels: { fileName: string; modelId: string; size: number; modifiedAt: number }[] = [];
 
 jest.mock('../src/platform/androidDevice', () => ({
   getAndroidDeviceInfo: jest.fn(async () => ({
@@ -35,7 +40,7 @@ jest.mock('../src/platform/androidDevice', () => ({
 jest.mock('../src/platform/modelDownloadBridge', () => ({
   nativeDownloadBridge: {
     prepareModelsDir: jest.fn(async () => MODELS_DIR),
-    listModels: jest.fn(async () => []),
+    listModels: jest.fn(async () => mockInstalledModels),
     download: jest.fn(async () => {
       throw new Error('download must not start during startup');
     }),
@@ -99,6 +104,7 @@ async function settle(): Promise<void> {
 beforeEach(() => {
   jest.clearAllMocks();
   runtime = null;
+  mockInstalledModels = [];
 });
 
 test('tier switches update tier state without reopening the DB or rebuilding stores', async () => {
@@ -147,6 +153,46 @@ test('tier switches update tier state without reopening the DB or rebuilding sto
   expect(runtime!.orchestrator).toBe(orchestrator);
   expect(runtime!.downloads).toBe(downloads);
 
+  await ReactTestRenderer.act(async () => {
+    tree.unmount();
+  });
+});
+
+test('a tier switch that reloads the model invalidates the orchestrator KV-warm marker', async () => {
+  const invalidateKvWarm = jest.spyOn(ChatOrchestrator.prototype, 'invalidateKvWarm');
+  // Both the tier-3 (4B) and tier-1 (0.8B) foreground models are installed, so
+  // each tier change resolves a path and actually reloads the engine.
+  mockInstalledModels = [
+    { fileName: 'Qwen3.5-4B-Unredacted-MAX.Q8_0.gguf', modelId: 'qwen3.5-4b-q8_0', size: 4482402720, modifiedAt: 0 },
+    { fileName: 'Qwen3.5-0.8B-Unredacted-MAX.Q8_0.gguf', modelId: 'qwen3.5-0.8b-q8_0', size: 811843584, modifiedAt: 0 },
+  ];
+
+  let tree!: ReactTestRenderer.ReactTestRenderer;
+  await ReactTestRenderer.act(async () => {
+    tree = ReactTestRenderer.create(
+      <AppProvider>
+        <Probe />
+      </AppProvider>,
+    );
+  });
+  await settle();
+
+  const orchestrator = runtime!.orchestrator;
+  expect(orchestrator).not.toBeNull();
+  // Startup binding happens before the orchestrator exists, so it cannot (and
+  // need not) invalidate anything.
+  expect(invalidateKvWarm).not.toHaveBeenCalled();
+
+  await ReactTestRenderer.act(async () => {
+    runtime!.setTierOverride(1 as DeviceTier);
+  });
+  await settle();
+
+  expect(runtime!.orchestrator).toBe(orchestrator);
+  expect(runtime!.usingMockEngine).toBe(false); // real (mocked) LlamaEngine is bound
+  expect(invalidateKvWarm).toHaveBeenCalledTimes(1);
+
+  invalidateKvWarm.mockRestore();
   await ReactTestRenderer.act(async () => {
     tree.unmount();
   });
