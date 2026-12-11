@@ -1,6 +1,7 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { AppState } from 'react-native';
 import { profileDevice, rssBudgetBytes, TIERS, type DeviceTier, type TierProfile } from '../../core/device/tiers';
+import { AutoDreamScheduler } from '../../core/extraction/autoDream';
 import { BackgroundDreamer, type DreamReport } from '../../core/extraction/dreamer';
 import type { InferenceEngine } from '../../core/inference/InferenceEngine';
 import { MockInferenceEngine } from '../../core/inference/mockEngine';
@@ -66,6 +67,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     dreamer: BackgroundDreamer;
     orchestrator: ChatOrchestrator;
   } | null>(null);
+
+  // Auto-dream reads the current persona through a ref so a scheduler created
+  // once per store set always sees the latest persona without resubscribing.
+  const personaIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    personaIdRef.current = persona?.id ?? null;
+  }, [persona]);
+
+  const autoDreamRef = useRef<AutoDreamScheduler | null>(null);
 
   const recommendedTier = useMemo<DeviceTier>(
     () => (device ? profileDevice(device).tier : 2),
@@ -157,6 +167,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           engine,
           mutex,
         });
+        if (!alive) return;
+        // Automatic background extraction: timer only, still gated by the
+        // dreamer's ResourceMutex (grace period + power) and yielding to chat.
+        autoDreamRef.current?.dispose();
+        autoDreamRef.current = new AutoDreamScheduler({
+          mutex,
+          dreamer,
+          getPowerState: getAndroidPowerState,
+          getPersonaId: () => personaIdRef.current,
+          stopInFlight: () => {
+            engine.stop().catch(() => undefined);
+          },
+          logError: (message, error) => {
+            if (__DEV__) console.warn(message, error);
+          },
+        });
         setStores({ personas, messages: msgStore, facts, episodic, triggers, dreamer, orchestrator });
       } catch {
         // Fallback for non-native environments (e.g. Jest render test)
@@ -168,10 +194,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
     const appSub = AppState.addEventListener('change', s => {
       mutex.setPhase(s === 'active' ? 'active' : s === 'background' ? 'background' : 'inactive');
+      autoDreamRef.current?.handleAppState(s);
     });
     const trimUnsub = subscribeTrimMemory(() => {
       setMemoryWarning(true);
       mutex.onMemoryWarning();
+      autoDreamRef.current?.onTrimMemory();
       engine.stop().catch(() => undefined);
     });
 
@@ -179,6 +207,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       alive = false;
       appSub.remove();
       trimUnsub();
+      autoDreamRef.current?.dispose();
+      autoDreamRef.current = null;
       coordinator?.dispose();
       engine.setTarget(mockEngine);
       realEngine.unload().catch(() => undefined);
