@@ -65,11 +65,16 @@ jobs:
           echo "sdkmanager: $CMDLINE/sdkmanager"
           "$CMDLINE/sdkmanager" --version
           yes | "$CMDLINE/sdkmanager" --licenses > /dev/null
+          # API 37 platforms are published with a minor suffix in the stable
+          # channel (repository2-3.xml has android-37.0/.1/.2, no bare
+          # android-37); install the .0 platform. The platform is installed
+          # separately so a name failure is obvious in the log.
+          "$CMDLINE/sdkmanager" --install "platforms;android-37.0"
           "$CMDLINE/sdkmanager" --install \
-            "platforms;android-37" \
             "build-tools;37.0.0" \
             "ndk;28.2.13676358" \
             "cmake;3.30.5"
+          "$CMDLINE/sdkmanager" --list_installed
 
       - name: Install dependencies
         run: npm ci
