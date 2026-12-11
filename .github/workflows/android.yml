@@ -1,0 +1,82 @@
+name: Android
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Same branch/PR: cancel the older run when a new one starts.
+concurrency:
+  group: android-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  assemble-debug:
+    name: Assemble debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # React Native 0.89 / op-sqlite / llama.rn require Node >= 22.11.0 and the
+      # Gradle plugin invokes `node` for autolinking and codegen during the
+      # Android build, so Node must be present before gradlew runs.
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.x'
+          cache: npm
+
+      # android/build.gradle pins AGP 9.2.1 / Gradle 9.4.1, both of which require
+      # a JDK >= 17 to run. Temurin 17 is the LTS the RN template targets.
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # The build declares compileSdk/targetSdk 37, buildToolsVersion 37.0.0 and
+      # ndkVersion 28.2.13676358 (android/build.gradle). API 37 and build-tools
+      # 37.0.0 are newer than what ubuntu-latest reliably ships, so install the
+      # exact pinned components rather than trusting the image. setup-android
+      # installs cmdline-tools, sets ANDROID_HOME / ANDROID_SDK_ROOT and accepts
+      # the SDK licenses; installing a package that is already present is a
+      # no-op. CMake is used by AGP to compile the new-architecture appmodules
+      # .so and the llama.cpp / op-sqlite native code.
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install pinned SDK components
+        run: |
+          sdkmanager --install \
+            "platforms;android-37" \
+            "build-tools;37.0.0" \
+            "ndk;28.2.13676358" \
+            "cmake;3.30.5"
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Caches the Gradle distribution and ~/.gradle between runs. Preferred
+      # over a hand-rolled actions/cache setup, which is deprecated for Gradle.
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      # debug is a debuggable variant, so the JS bundle is not built and no
+      # Metro server is needed. --no-daemon avoids leaving a daemon behind on
+      # the ephemeral runner. First build compiles llama.cpp / op-sqlite for all
+      # four ABIs and can take 10-20 minutes.
+      - name: Assemble debug APK
+        run: cd android && ./gradlew assembleDebug --no-daemon
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
