@@ -1,5 +1,6 @@
 import { MODELS, TIERS, type DeviceTier, type TierProfile } from '../core/device/tiers';
 import type { InferenceEngine, LoadOptions } from '../core/inference/InferenceEngine';
+import { EMBEDDING_MODEL } from './modelManager';
 
 export interface EngineModelPaths {
   foreground: string | null;
@@ -28,10 +29,11 @@ export function resolveEnginePaths(
     : has(tier.background.file)
       ? tier.background.file
       : null;
+  const embedding = has(EMBEDDING_MODEL.file) ? EMBEDDING_MODEL.file : null;
   return {
     foreground: fg,
     background: bg,
-    embedding: has('bge-small-zh-v1.5-q8_0.gguf') ? 'bge-small-zh-v1.5-q8_0.gguf' : null,
+    embedding,
   };
 }
 

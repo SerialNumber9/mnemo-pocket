@@ -1,6 +1,8 @@
 import { HF_REPO, type ModelSpec } from '../core/device/tiers';
 import type { InferenceEngine } from '../core/inference/InferenceEngine';
 
+export { EMBEDDING_MODEL } from '../core/device/tiers';
+
 export interface BenchmarkResult {
   prefillTps: number;
   decodeTps: number;
@@ -14,14 +16,13 @@ export interface DownloadProgress {
   ratio: number;
 }
 
-export const EMBEDDING_MODEL: ModelSpec = {
-  id: 'bge-small-zh-v1.5-q8_0',
-  file: 'bge-small-zh-v1.5-q8_0.gguf',
-  approxBytes: 98 * 1024 * 1024,
-};
-
+/** HF resolve endpoints require URI-encoded segments with slashes preserved. */
 export function hfDownloadUrl(spec: ModelSpec, repo = HF_REPO): string {
-  return `https://huggingface.co/${repo}/resolve/main/${spec.file}`;
+  const path = (spec.remotePath ?? spec.file)
+    .split('/')
+    .map(encodeURIComponent)
+    .join('/');
+  return `https://huggingface.co/${repo}/resolve/main/${path}`;
 }
 
 export function localModelPath(modelsDir: string, spec: ModelSpec): string {

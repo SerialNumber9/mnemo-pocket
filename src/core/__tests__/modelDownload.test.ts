@@ -1,7 +1,8 @@
-import { MODELS, modelsForTier } from '../device/tiers';
 import {
+  allDownloadableModels,
   DownloadCoordinatorDeps,
   DownloadEvent,
+  EMBEDDING_DOWNLOAD,
   InstalledModel,
   ModelDownloadCoordinator,
   NativeDownloadBridge,
@@ -11,7 +12,14 @@ import {
   progressRatio,
   validateDownload,
 } from '../../platform/modelDownload';
-import { EMBEDDING_DOWNLOAD } from '../../platform/modelDownload';
+import {
+  EMBEDDING_HF_REPO,
+  HF_REPO,
+  MODELS,
+  TIERS,
+  modelsForTier,
+} from '../device/tiers';
+import { EMBEDDING_MODEL, hfDownloadUrl } from '../../platform/modelManager';
 
 const MODELS_DIR = '/data/user/0/com.mnemopocket/files/models';
 const MB = 1024 ** 2;
@@ -109,13 +117,85 @@ describe('download path and integrity', () => {
     expect(validateDownload({ size: 0 }, { size: 0 })).toBe(false);
   });
 
-  it('builds Hugging Face URLs for foreground/background/embedding models', () => {
-    expect(downloadRequestFor(modelsForTier(1)[0]).url).toBe(
-      `https://huggingface.co/prithivMLmods/Qwen3.5-abliterated-MAX-AIO-GGUF/resolve/main/${MODELS.q08b.file}`,
-    );
-    expect(downloadRequestFor(modelsForTier(2)[1]).url).toContain(MODELS.q2b.file);
-    expect(downloadRequestFor(EMBEDDING_DOWNLOAD).url).toContain('BAAI/bge-small-zh-v1.5');
-    expect(downloadRequestFor(EMBEDDING_DOWNLOAD).chunkBytes).toBeLessThanOrEqual(8 * 1024 * 1024);
+  it('builds exact, encoded Hugging Face URLs and metadata for all models', () => {
+    const expected = [
+      {
+        spec: MODELS.q08b,
+        repo: HF_REPO,
+        path: 'Qwen3.5-0.8B-Unredacted-MAX-GGUF/Qwen3.5-0.8B-Unredacted-MAX.Q8_0.gguf',
+        bytes: 811843584,
+        sha256: 'f76bec025f5513ec1bf4485c1c60bda3ee37e642685b54e86631ca2db553bf59',
+      },
+      {
+        spec: MODELS.q2b,
+        repo: HF_REPO,
+        path: 'Qwen3.5-2B-Unredacted-MAX-GGUF/Qwen3.5-2B-Unredacted-MAX.Q8_0.gguf',
+        bytes: 2012012544,
+        sha256: '96b8c31aa960dbc8c74334a1498d9cad7a7f9dbe769063a8b0867a62f7278944',
+      },
+      {
+        spec: MODELS.q4b,
+        repo: HF_REPO,
+        path: 'Qwen3.5-4B-Unredacted-MAX-GGUF/Qwen3.5-4B-Unredacted-MAX.Q8_0.gguf',
+        bytes: 4482402720,
+        sha256: '1dbef110026cb6024c75aced1090fd1fb0ac6fab846139ac6b00a99e843f1398',
+      },
+      {
+        spec: EMBEDDING_MODEL,
+        repo: EMBEDDING_HF_REPO,
+        path: 'bge-small-zh-v1.5-q8_0.gguf',
+        bytes: 26472640,
+        sha256: '5a88d266870fbd27c6f329df60de80e2d4cf3bbd5e6f080bd5c1b2e5abb12039',
+      },
+    ];
+
+    for (const { spec, repo, path, bytes, sha256 } of expected) {
+      expect(hfDownloadUrl(spec, repo)).toBe(
+        `https://huggingface.co/${repo}/resolve/main/${path}`,
+      );
+      const req = downloadRequestFor(spec as typeof EMBEDDING_DOWNLOAD);
+      expect(req).toMatchObject({
+        modelId: spec.id,
+        fileName: spec.file,
+        url: `https://huggingface.co/${repo}/resolve/main/${path}`,
+        expectedBytes: bytes,
+        sha256,
+        chunkBytes: 1024 * 1024,
+      });
+      expect(spec.approxBytes).toBe(bytes);
+      expect(spec.sha256).toBe(sha256);
+      expect(spec.file).not.toContain('/');
+    }
+    expect(downloadRequestFor(EMBEDDING_DOWNLOAD).chunkBytes).toBeLessThanOrEqual(8 * MB);
+  });
+
+  it('assigns authoritative metadata to every role and tier profile', () => {
+    const expectedSpecs = [MODELS.q08b, MODELS.q2b, MODELS.q4b, EMBEDDING_MODEL];
+    const roles = new Map(allDownloadableModels().map(m => [m.id, m.role]));
+
+    for (const spec of expectedSpecs) {
+      expect(roles.get(spec.id)).toBeDefined();
+    }
+    expect(roles.get(EMBEDDING_MODEL.id)).toBe('embedding');
+    expect(roles.get(MODELS.q08b.id)).toBe('background');
+    expect(roles.get(MODELS.q2b.id)).toBe('foreground');
+    expect(roles.get(MODELS.q4b.id)).toBe('foreground');
+
+    expect(TIERS[1]).toMatchObject({
+      foreground: MODELS.q08b,
+      background: MODELS.q08b,
+      sharedModel: true,
+    });
+    expect(TIERS[2]).toMatchObject({
+      foreground: MODELS.q2b,
+      background: MODELS.q08b,
+      sharedModel: false,
+    });
+    expect(TIERS[3]).toMatchObject({
+      foreground: MODELS.q4b,
+      background: MODELS.q2b,
+      sharedModel: false,
+    });
   });
 
   it('clamps progress ratio', () => {

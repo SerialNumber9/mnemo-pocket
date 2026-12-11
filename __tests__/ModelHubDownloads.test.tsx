@@ -41,8 +41,8 @@ function runtime(overrides: Partial<AppRuntime> = {}): AppRuntime {
     },
     tier: {
       tier: 1,
-      foreground: { id: 'qwen3.5-0.8b-q8_0', file: 'Qwen3.5-0.8B-Q8_0.gguf', approxBytes: 800 * 1024 ** 2 },
-      background: { id: 'qwen3.5-0.8b-q8_0', file: 'Qwen3.5-0.8B-Q8_0.gguf', approxBytes: 800 * 1024 ** 2 },
+      foreground: { id: 'qwen3.5-0.8b-q8_0', file: 'Qwen3.5-0.8B-Unredacted-MAX.Q8_0.gguf', approxBytes: 811843584 },
+      background: { id: 'qwen3.5-0.8b-q8_0', file: 'Qwen3.5-0.8B-Unredacted-MAX.Q8_0.gguf', approxBytes: 811843584 },
       sharedModel: true,
       nCtx: 3072,
       cacheType: 'q8_0',
@@ -140,7 +140,7 @@ describe('ModelHubScreen on-demand download contract', () => {
     const tree = await renderHub(runtime());
     const texts = findTexts(rootJson(tree));
     expect(texts.some(t => t.includes('按需下载'))).toBe(true);
-    expect(texts.join('\n')).toContain('Qwen3.5-0.8B-Q8_0.gguf');
+    expect(texts.join('\n')).toContain('Qwen3.5-0.8B-Unredacted-MAX.Q8_0.gguf');
     expect(texts.join('\n')).toContain('huggingface.co');
     expect(texts).toContain('一键测速');
     await ReactTestRenderer.act(async () => tree.unmount());
@@ -171,7 +171,7 @@ describe('ModelHubScreen on-demand download contract', () => {
       downloadButton!.props.onPress();
     });
     expect(start).toHaveBeenCalledTimes(1);
-    expect(start.mock.calls[0][0]).toMatchObject({ file: 'Qwen3.5-0.8B-Q8_0.gguf' });
+    expect(start.mock.calls[0][0]).toMatchObject({ file: 'Qwen3.5-0.8B-Unredacted-MAX.Q8_0.gguf' });
     await ReactTestRenderer.act(async () => tree.unmount());
   });
 
@@ -189,14 +189,14 @@ describe('ModelHubScreen on-demand download contract', () => {
         downloadStates: {
           'qwen3.5-0.8b-q8_0': {
             modelId: 'qwen3.5-0.8b-q8_0',
-            fileName: 'Qwen3.5-0.8B-Q8_0.gguf',
+            fileName: 'Qwen3.5-0.8B-Unredacted-MAX.Q8_0.gguf',
             status: 'downloading',
             receivedBytes: 40 * 1024 ** 2,
             totalBytes: 100 * 1024 ** 2,
           },
           'qwen3.5-2b-q8_0': {
             modelId: 'qwen3.5-2b-q8_0',
-            fileName: 'Qwen3.5-2B-Q8_0.gguf',
+            fileName: 'Qwen3.5-2B-Unredacted-MAX.Q8_0.gguf',
             status: 'error',
             receivedBytes: 0,
             totalBytes: 100 * 1024 ** 2,
@@ -222,13 +222,13 @@ describe('ModelHubScreen on-demand download contract', () => {
           cancel,
           delete: remove,
           subscribe: () => () => undefined,
-          isInstalled: (file: string) => file === 'Qwen3.5-2B-Q8_0.gguf',
-          installed: [{ fileName: 'Qwen3.5-2B-Q8_0.gguf', modelId: 'qwen3.5-2b-q8_0', size: 2 * 1024 ** 3, modifiedAt: 0 }],
+          isInstalled: (file: string) => file === 'Qwen3.5-2B-Unredacted-MAX.Q8_0.gguf',
+          installed: [{ fileName: 'Qwen3.5-2B-Unredacted-MAX.Q8_0.gguf', modelId: 'qwen3.5-2b-q8_0', size: 2012012544, modifiedAt: 0 }],
         },
         downloadStates: {
           'qwen3.5-0.8b-q8_0': {
             modelId: 'qwen3.5-0.8b-q8_0',
-            fileName: 'Qwen3.5-0.8B-Q8_0.gguf',
+            fileName: 'Qwen3.5-0.8B-Unredacted-MAX.Q8_0.gguf',
             status: 'downloading',
             receivedBytes: 1,
             totalBytes: 2,
@@ -245,7 +245,7 @@ describe('ModelHubScreen on-demand download contract', () => {
     await ReactTestRenderer.act(async () => cancelButton!.props.onPress());
     await ReactTestRenderer.act(async () => removeButton!.props.onPress());
     expect(cancel).toHaveBeenCalledWith('qwen3.5-0.8b-q8_0');
-    expect(remove).toHaveBeenCalledWith(expect.objectContaining({ file: 'Qwen3.5-2B-Q8_0.gguf' }));
+    expect(remove).toHaveBeenCalledWith(expect.objectContaining({ file: 'Qwen3.5-2B-Unredacted-MAX.Q8_0.gguf' }));
     await ReactTestRenderer.act(async () => tree.unmount());
   });
 
@@ -264,7 +264,7 @@ describe('ModelHubScreen on-demand download contract', () => {
         downloadStates: {
           'qwen3.5-0.8b-q8_0': {
             modelId: 'qwen3.5-0.8b-q8_0',
-            fileName: 'Qwen3.5-0.8B-Q8_0.gguf',
+            fileName: 'Qwen3.5-0.8B-Unredacted-MAX.Q8_0.gguf',
             status: 'downloading',
             receivedBytes: 1,
             totalBytes: 2,

@@ -8,9 +8,12 @@ export interface DeviceInfo {
 
 export interface ModelSpec {
   id: string;
-  file: string; // GGUF file name within the HF repo
+  /** Repo-relative Hugging Face path; may contain subdirectories. */
+  remotePath?: string;
+  /** Flat app-private filename used by the native downloader and engine. */
+  file: string;
+  /** Exact remote file size in bytes. */
   approxBytes: number;
-  /** Optional SHA-256 published by the upstream release; enables strong validation. */
   sha256?: string;
 }
 
@@ -34,30 +37,55 @@ export interface TierProfile {
 }
 
 export const HF_REPO = 'prithivMLmods/Qwen3.5-abliterated-MAX-AIO-GGUF';
-export const EMBEDDING_HF_REPO = 'BAAI/bge-small-zh-v1.5';
-const GB = 1024 ** 3;
+export const EMBEDDING_HF_REPO = 'CompendiumLabs/bge-small-zh-v1.5-gguf';
 
-// TODO(M2): confirm exact GGUF filenames in the HF repo; exact size is validated
-// from the server's Content-Length/Content-Range and sha256 when published.
 export const MODELS = {
-  q08b: { id: 'qwen3.5-0.8b-q8_0', file: 'Qwen3.5-0.8B-Q8_0.gguf', approxBytes: 0.8 * GB },
-  q2b: { id: 'qwen3.5-2b-q8_0', file: 'Qwen3.5-2B-Q8_0.gguf', approxBytes: 2.0 * GB },
-  q4b: { id: 'qwen3.5-4b-q8_0', file: 'Qwen3.5-4B-Q8_0.gguf', approxBytes: 4.2 * GB },
+  q08b: {
+    id: 'qwen3.5-0.8b-q8_0',
+    remotePath: 'Qwen3.5-0.8B-Unredacted-MAX-GGUF/Qwen3.5-0.8B-Unredacted-MAX.Q8_0.gguf',
+    file: 'Qwen3.5-0.8B-Unredacted-MAX.Q8_0.gguf',
+    approxBytes: 811843584,
+    sha256: 'f76bec025f5513ec1bf4485c1c60bda3ee37e642685b54e86631ca2db553bf59',
+  },
+  q2b: {
+    id: 'qwen3.5-2b-q8_0',
+    remotePath: 'Qwen3.5-2B-Unredacted-MAX-GGUF/Qwen3.5-2B-Unredacted-MAX.Q8_0.gguf',
+    file: 'Qwen3.5-2B-Unredacted-MAX.Q8_0.gguf',
+    approxBytes: 2012012544,
+    sha256: '96b8c31aa960dbc8c74334a1498d9cad7a7f9dbe769063a8b0867a62f7278944',
+  },
+  q4b: {
+    id: 'qwen3.5-4b-q8_0',
+    remotePath: 'Qwen3.5-4B-Unredacted-MAX-GGUF/Qwen3.5-4B-Unredacted-MAX.Q8_0.gguf',
+    file: 'Qwen3.5-4B-Unredacted-MAX.Q8_0.gguf',
+    approxBytes: 4482402720,
+    sha256: '1dbef110026cb6024c75aced1090fd1fb0ac6fab846139ac6b00a99e843f1398',
+  },
 } satisfies Record<string, ModelSpec>;
 
+export const EMBEDDING_MODEL: ModelSpec = {
+  id: 'bge-small-zh-v1.5-q8_0',
+  remotePath: 'bge-small-zh-v1.5-q8_0.gguf',
+  file: 'bge-small-zh-v1.5-q8_0.gguf',
+  approxBytes: 26472640,
+  sha256: '5a88d266870fbd27c6f329df60de80e2d4cf3bbd5e6f080bd5c1b2e5abb12039',
+};
+
 export const DOWNLOADABLE_MODELS: DownloadableModel[] = [
-  { ...MODELS.q08b, role: 'background', tiers: [1, 2, 3], label: 'Qwen3.5 0.8B Q8_0（后台/轻量）' },
-  { ...MODELS.q2b, role: 'foreground', tiers: [2, 3], label: 'Qwen3.5 2B Q8_0（前台）' },
-  { ...MODELS.q4b, role: 'foreground', tiers: [3], label: 'Qwen3.5 4B Q8_0（高性能可选）' },
+  { ...MODELS.q08b, role: 'background', tiers: [1, 2, 3], label: 'Qwen3.5 0.8B Unredacted-MAX Q8_0（后台/轻量）' },
+  { ...MODELS.q2b, role: 'foreground', tiers: [2, 3], label: 'Qwen3.5 2B Unredacted-MAX Q8_0（前台）' },
+  { ...MODELS.q4b, role: 'foreground', tiers: [3], label: 'Qwen3.5 4B Unredacted-MAX Q8_0（高性能可选）' },
 ];
 
 export function modelsForTier(tier: DeviceTier): DownloadableModel[] {
   return DOWNLOADABLE_MODELS.filter(m => m.tiers.includes(tier));
 }
 
-export function modelRepo(model: DownloadableModel): string {
-  return model.role === 'embedding' ? EMBEDDING_HF_REPO : HF_REPO;
+export function modelRepo(model: DownloadableModel | ModelSpec): string {
+  return model.id === EMBEDDING_MODEL.id ? EMBEDDING_HF_REPO : HF_REPO;
 }
+
+const GB = 1024 ** 3;
 
 export const TIERS: Record<DeviceTier, TierProfile> = {
   1: { tier: 1, foreground: MODELS.q08b, background: MODELS.q08b, sharedModel: true, nCtx: 3072, cacheType: 'q8_0' },
