@@ -41,8 +41,18 @@ function runtime(overrides: Partial<AppRuntime> = {}): AppRuntime {
     },
     tier: {
       tier: 1,
-      foreground: { id: 'qwen3.5-0.8b-q8_0', file: 'Qwen3.5-0.8B-Unredacted-MAX.Q8_0.gguf', approxBytes: 811843584 },
-      background: { id: 'qwen3.5-0.8b-q8_0', file: 'Qwen3.5-0.8B-Unredacted-MAX.Q8_0.gguf', approxBytes: 811843584 },
+      foreground: {
+        id: 'qwen3.5-0.8b-q8_0',
+        remotePath: 'Qwen3.5-0.8B-Unredacted-MAX-GGUF/Qwen3.5-0.8B-Unredacted-MAX.Q8_0.gguf',
+        file: 'Qwen3.5-0.8B-Unredacted-MAX.Q8_0.gguf',
+        approxBytes: 811843584,
+      },
+      background: {
+        id: 'qwen3.5-0.8b-q8_0',
+        remotePath: 'Qwen3.5-0.8B-Unredacted-MAX-GGUF/Qwen3.5-0.8B-Unredacted-MAX.Q8_0.gguf',
+        file: 'Qwen3.5-0.8B-Unredacted-MAX.Q8_0.gguf',
+        approxBytes: 811843584,
+      },
       sharedModel: true,
       nCtx: 3072,
       cacheType: 'q8_0',

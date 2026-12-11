@@ -9,7 +9,7 @@ export interface DeviceInfo {
 export interface ModelSpec {
   id: string;
   /** Repo-relative Hugging Face path; may contain subdirectories. */
-  remotePath?: string;
+  remotePath: string;
   /** Flat app-private filename used by the native downloader and engine. */
   file: string;
   /** Exact remote file size in bytes. */

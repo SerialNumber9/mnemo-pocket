@@ -18,7 +18,7 @@ export interface DownloadProgress {
 
 /** HF resolve endpoints require URI-encoded segments with slashes preserved. */
 export function hfDownloadUrl(spec: ModelSpec, repo = HF_REPO): string {
-  const path = (spec.remotePath ?? spec.file)
+  const path = spec.remotePath
     .split('/')
     .map(encodeURIComponent)
     .join('/');

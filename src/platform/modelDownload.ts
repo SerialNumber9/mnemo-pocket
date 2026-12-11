@@ -179,7 +179,12 @@ export class ModelDownloadCoordinator {
   }
 
   pathFor(fileName: string): string {
-    return localModelPath(this.deps.modelsDir, { id: fileName, file: fileName, approxBytes: 0 });
+    return localModelPath(this.deps.modelsDir, {
+      id: fileName,
+      remotePath: fileName,
+      file: fileName,
+      approxBytes: 0,
+    });
   }
 
   async start(model: DownloadableModel): Promise<void> {
