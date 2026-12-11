@@ -62,6 +62,22 @@ class MnemoDeviceModule(private val reactCtx: ReactApplicationContext) :
     }
   }
 
+  /**
+   * Lightweight process RSS in bytes for periodic foreground sampling.
+   *
+   * Uses the same expression as `getDeviceInfo` so both paths agree. The
+   * ActivityManager/Vulkan probes stay in `getDeviceInfo`: this method exists so
+   * a 60s refresh does not rebuild the whole device snapshot.
+   */
+  @ReactMethod
+  fun getRssBytes(promise: Promise) {
+    try {
+      promise.resolve((Debug.getPss() * 1024L).toDouble())
+    } catch (e: Exception) {
+      promise.reject("RSS_ERR", e)
+    }
+  }
+
   @ReactMethod
   fun getPowerState(promise: Promise) {
     try {
