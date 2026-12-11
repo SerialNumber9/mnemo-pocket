@@ -1,6 +1,7 @@
 import { NativeEventEmitter, NativeModules, Platform } from 'react-native';
 import {
   DEFAULT_ANDROID_MODELS_DIR,
+  getFreeDiskBytes,
   type AndroidDeviceSnapshot,
 } from './androidDevice';
 import type {
@@ -47,6 +48,7 @@ export const nativeDownloadBridge: NativeDownloadBridge = {
     const sub = emitter?.addListener(event, (value: unknown) => cb(value as DownloadEvent)) ?? { remove: () => {} };
     return { remove: () => sub.remove() };
   },
+  getFreeDiskBytes: async (path: string) => getFreeDiskBytes(path),
 };
 
 /**

@@ -51,6 +51,8 @@ export interface NativeDownloadBridge {
   cancel(downloadId: string): Promise<boolean>;
   deleteModel(fileName: string): Promise<boolean>;
   addListener(event: string, cb: (event: DownloadEvent) => void): { remove(): void };
+  /** Free bytes for `path`, or null when unknown (skips the pre-download check). */
+  getFreeDiskBytes?(path: string): Promise<number | null>;
 }
 
 export interface DownloadCoordinatorDeps {
@@ -58,6 +60,21 @@ export interface DownloadCoordinatorDeps {
   modelsDir: string;
   downloadableModels?: DownloadableModel[];
   tier?: DeviceTier;
+}
+
+/**
+ * Headroom kept free beyond the model's own size: the downloader writes
+ * `<file>.part` before renaming, and the OS/other apps need breathing room.
+ */
+export const SAFETY_MARGIN_BYTES = 512 * 1024 * 1024;
+
+const MB = 1024 ** 2;
+
+/** Human-readable shortfall message shown in the model hub. */
+export function insufficientSpaceMessage(requiredBytes: number, freeBytes: number): string {
+  return `磁盘空间不足：需要约 ${Math.ceil(requiredBytes / MB)} MB，可用 ${Math.floor(
+    freeBytes / MB,
+  )} MB`;
 }
 
 /** Only app-private /data/<pkg>/files/models is accepted (never /data/local/tmp). */
@@ -196,6 +213,35 @@ export class ModelDownloadCoordinator {
     if (existing?.status === 'done' && this.isInstalled(model.file)) return;
 
     this.active.add(model.id);
+
+    // Fail fast before the native layer starts a multi-GB transfer that would
+    // otherwise die mid-write with an opaque I/O error. The probe only exists
+    // when the platform can report free space; without it (non-Android, mocks,
+    // older builds) we stay fully synchronous and keep the historical behavior.
+    // No download has started yet, so nothing can emit progress during the wait.
+    const probe = this.deps.bridge.getFreeDiskBytes;
+    if (probe) {
+      const freeBytes = await probe
+        .call(this.deps.bridge, this.deps.modelsDir)
+        .catch(() => null);
+      if (typeof freeBytes === 'number' && Number.isFinite(freeBytes)) {
+        const requiredBytes = model.approxBytes + SAFETY_MARGIN_BYTES;
+        if (freeBytes < requiredBytes) {
+          this.set({
+            modelId: model.id,
+            fileName: model.file,
+            status: 'error',
+            receivedBytes: 0,
+            totalBytes: model.approxBytes,
+            error: insufficientSpaceMessage(requiredBytes, freeBytes),
+          });
+          this.active.delete(model.id);
+          this.nativeIds.delete(model.id);
+          return;
+        }
+      }
+    }
+
     this.set({
       modelId: model.id,
       fileName: model.file,

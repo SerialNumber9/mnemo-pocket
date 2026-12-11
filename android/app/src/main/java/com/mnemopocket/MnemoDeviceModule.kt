@@ -9,16 +9,18 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.BatteryManager
 import android.os.Debug
+import android.os.StatFs
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.modules.core.DeviceEventManagerModule
+import java.io.File
 
 /**
  * Exposes Android hardware profiling (RAM, Vulkan GPU, battery, RSS),
- * model directory path, and onTrimMemory pressure events to JS.
+ * model directory path, free disk space, and onTrimMemory pressure events to JS.
  */
 class MnemoDeviceModule(private val reactCtx: ReactApplicationContext) :
   ReactContextBaseJavaModule(reactCtx), ComponentCallbacks2 {
@@ -79,6 +81,30 @@ class MnemoDeviceModule(private val reactCtx: ReactApplicationContext) :
       promise.resolve(map)
     } catch (e: Exception) {
       promise.reject("POWER_ERR", e)
+    }
+  }
+
+  /**
+   * Free bytes available on the volume that holds `path`.
+   *
+   * The path need not exist yet (`filesDir/models` is created on first
+   * download): walk up to the nearest existing ancestor so a not-yet-created
+   * models directory still reports its real volume. Resolves a Double because
+   * the JS bridge only carries doubles.
+   */
+  @ReactMethod
+  fun getFreeSpace(path: String, promise: Promise) {
+    try {
+      if (path.isBlank()) throw IllegalArgumentException("Path is required")
+      var target = File(path)
+      while (!target.exists()) {
+        target = target.parentFile
+          ?: throw IllegalArgumentException("No existing ancestor for $path")
+      }
+      val stat = StatFs(target.absolutePath)
+      promise.resolve(stat.availableBytes.toDouble())
+    } catch (e: Exception) {
+      promise.reject("FREE_SPACE_ERR", e)
     }
   }
 

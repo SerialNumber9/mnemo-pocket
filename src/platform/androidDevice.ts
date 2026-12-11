@@ -27,6 +27,7 @@ const nativeMod = NativeModules.MnemoDevice as
   | {
       getDeviceInfo(): Promise<AndroidDeviceSnapshot>;
       getPowerState(): Promise<PowerState>;
+      getFreeSpace?(path: string): Promise<number>;
     }
   | undefined;
 
@@ -45,6 +46,25 @@ export async function getAndroidPowerState(): Promise<PowerState> {
     return await nativeMod.getPowerState();
   } catch {
     return { charging: true, batteryLevel: 1.0 };
+  }
+}
+
+/**
+ * Free bytes on the volume holding `path` (e.g. the models directory).
+ *
+ * Returns `null` when the native module or `getFreeSpace` is unavailable (non-
+ * Android runtimes, older builds, mocks) or when the call fails. Callers must
+ * treat `null` as "unknown" and skip the check rather than fail the download.
+ */
+export async function getFreeDiskBytes(path: string): Promise<number | null> {
+  if (!nativeMod?.getFreeSpace) return null;
+  try {
+    const bytes = await nativeMod.getFreeSpace(path);
+    return typeof bytes === 'number' && Number.isFinite(bytes) && bytes >= 0
+      ? bytes
+      : null;
+  } catch {
+    return null;
   }
 }
 
