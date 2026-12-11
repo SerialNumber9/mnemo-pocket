@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { AppState } from 'react-native';
-import { profileDevice, rssBudgetBytes, TIERS, type DeviceTier, type TierProfile } from '../../core/device/tiers';
+import { EMBEDDER_RSS_BYTES, isMemoryHealthy, profileDevice, TIERS, type DeviceTier, type TierProfile } from '../../core/device/tiers';
 import { AutoDreamScheduler } from '../../core/extraction/autoDream';
 import { BackgroundDreamer, type DreamReport } from '../../core/extraction/dreamer';
 import type { InferenceEngine } from '../../core/inference/InferenceEngine';
@@ -22,6 +22,7 @@ import {
   type EngineBindingOptions,
   type EngineModelPaths,
 } from '../../platform/engineBinding';
+import { createEmbedderFn, Embedder } from '../../platform/embedder';
 import { LlamaEngine } from '../../platform/llamaEngine';
 import { nativeDownloadBridge } from '../../platform/modelDownloadBridge';
 import { ModelDownloadCoordinator, type DownloadState } from '../../platform/modelDownload';
@@ -68,6 +69,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [memoryWarning, setMemoryWarning] = useState(false);
   const [downloads, setDownloads] = useState<ModelDownloadCoordinator | null>(null);
   const [downloadStates, setDownloadStates] = useState<Record<string, DownloadState>>({});
+  const [embedderRssBytes, setEmbedderRssBytes] = useState(0);
   const [useRealEngine, setUseRealEngine] = useState(false);
   const mountedRef = useRef(true);
   const bindGeneration = useRef(0);
@@ -92,6 +94,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   // Tier profile the loaded foreground was bound with; n_ctx/cacheType differ
   // per tier, so a tier change must reload even when the file is the same.
   const loadedTierRef = useRef<DeviceTier | null>(null);
+  const embedderRef = useRef<Embedder | null>(null);
   const [stores, setStores] = useState<{
     personas: PersonaStore;
     messages: MessageStore;
@@ -354,10 +357,65 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       try {
         const db = await openMemoryCore();
         if (!alive) return;
+
+        // Standalone embedder for hybrid recall. It owns a *separate*
+        // LlamaEngine so chat model swaps never invalidate it. When the GGUF is
+        // absent or fails to load, vec stays false and recall is pure FTS.
+        // model-rebind moved path resolution into applyTierBinding/handleModelSetChange,
+        // so init resolves the embedding slot here from the refreshed install list.
+        let embedder: Embedder | null = null;
+        const initEmbeddingFile = resolveEnginePaths(
+          coordinator.installed.map(m => m.fileName),
+          TIERS[tierOverrideRef.current ?? profileDevice(dev).tier],
+        ).embedding;
+        if (initEmbeddingFile) {
+          const candidate = new Embedder();
+          const loaded = await candidate.load(dev.modelsDir);
+          if (!alive) {
+            await candidate.unload().catch(() => undefined);
+            return;
+          }
+          if (loaded) {
+            embedder = candidate;
+          } else {
+            await candidate.unload().catch(() => undefined);
+          }
+        }
+
         const personas = new PersonaStore(db);
         const msgStore = new MessageStore(db);
         const facts = new FactStore(db);
-        const episodic = new EpisodicStore(db, { vec: false });
+        let episodic = new EpisodicStore(
+          db,
+          embedder ? { vec: true, embed: createEmbedderFn(embedder) } : { vec: false },
+        );
+        // Records the embedding source and clears vectors from a previous
+        // model. A missing sqlite-vec table also resolves false.
+        let vecReady = embedder ? await episodic.initVectorIndex() : false;
+        if (embedder && vecReady) {
+          // First-embed check: the vec0 table has 512 columns, so a model with
+          // a different hidden size can never be indexed. Probe once at startup
+          // and drop the whole vector leg instead of failing on the first add.
+          try {
+            await embedder.embed('记忆检索');
+          } catch {
+            // Dimension mismatch is logged (and the embedder marked unusable)
+            // by the Embedder itself; transient engine errors keep vec enabled
+            // so a later query can still succeed.
+          }
+          if (embedder.dimensionRejected) vecReady = false;
+        }
+        if (embedder && !vecReady) {
+          // No usable vector index: release the ~100 MB embedder and behave
+          // exactly like vec: false (pure FTS) without surfacing an error.
+          await embedder.unload().catch(() => undefined);
+          embedder = null;
+          episodic = new EpisodicStore(db, { vec: false });
+        }
+        if (embedder) {
+          embedderRef.current = embedder;
+          if (alive) setEmbedderRssBytes(EMBEDDER_RSS_BYTES);
+        }
         const triggers = new TriggerStore(db);
         await personas.ensureDefault();
 
@@ -443,6 +501,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       coordinatorRef.current?.dispose();
       coordinatorRef.current = null;
       orchestratorRef.current = null;
+      embedderRef.current?.unload().catch(() => undefined);
+      embedderRef.current = null;
       engine.setTarget(mockEngine);
       realEngine.unload().catch(() => undefined);
     };
@@ -472,7 +532,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return report;
   }, [stores, refreshState]);
 
-  const memoryHealthy = !memoryWarning && (!device || device.rssBytes < rssBudgetBytes(device));
+  const memoryHealthy = !memoryWarning && (!device || isMemoryHealthy(device, device.rssBytes, embedderRssBytes));
 
   const value: AppRuntime = {
     ready,

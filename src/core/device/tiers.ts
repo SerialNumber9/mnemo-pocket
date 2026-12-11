@@ -110,3 +110,23 @@ export function profileDevice(d: DeviceInfo): TierProfile {
 export function rssBudgetBytes(d: DeviceInfo): number {
   return d.totalRamBytes * RSS_BUDGET_RATIO;
 }
+
+/**
+ * Resident footprint of the standalone bge-small-zh embedder: the q8_0 GGUF is
+ * ~26 MB, but llama.cpp keeps the mmap'd weights plus the context/KV buffers
+ * resident, so budget ~100 MB for the process.
+ */
+export const EMBEDDER_RSS_BYTES = 100 * 1024 * 1024;
+
+/**
+ * Spec §1.2 peak-RSS check. `embedderRssBytes` is added only while the
+ * embedding engine is actually loaded; Tier 1 (8 GB) still has ~4.4 GB of
+ * budget, so the ~100 MB embedder never by itself marks memory unhealthy.
+ */
+export function isMemoryHealthy(
+  d: DeviceInfo,
+  rssBytes: number,
+  embedderRssBytes = 0,
+): boolean {
+  return rssBytes + embedderRssBytes < rssBudgetBytes(d);
+}
