@@ -141,12 +141,16 @@ class MnemoDownloadModule(private val reactCtx: ReactApplicationContext) :
     }
   }
 
-  override fun onCancelled() {
+  // RN 0.89 removed the legacy onCatalystInstanceDestroy/onCancelled hooks;
+  // teardown goes through BaseJavaModule.invalidate(). Cancel every in-flight
+  // download so a dying bridge does not leave threads writing to files.
+  override fun invalidate() {
     jobs.values.forEach { job ->
       job.canceled = true
       job.connection?.disconnect()
       job.thread.interrupt()
     }
+    super.invalidate()
   }
 
   private fun parseRequest(options: ReadableMap): DownloadRequest {
