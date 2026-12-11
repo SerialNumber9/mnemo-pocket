@@ -11,7 +11,30 @@ import {
 } from 'react-native';
 import type { Message } from '../../core/memory/messageStore';
 import { moodLabelFromValence } from '../../core/memory/personaStore';
+import { SendStoppedError } from '../../core/orchestrator/chatOrchestrator';
 import { useApp } from '../context/AppContext';
+
+/** Turns the orchestrator's technical errors into something a user can read. */
+function readableSendError(e: unknown): string {
+  const message = e instanceof Error ? e.message : String(e);
+  if (message.includes('Background extraction is active')) {
+    return '后台记忆整理正在占用模型，请稍后重试。';
+  }
+  if (message.includes('not loaded')) {
+    return '模型尚未加载，请先在「模型」页启用本地模型。';
+  }
+  return message || '发送失败，请重试。';
+}
+
+function isStopError(e: unknown): boolean {
+  return e instanceof SendStoppedError || (e instanceof Error && e.name === 'SendStoppedError');
+}
+
+interface SendFailure {
+  message: string;
+  /** Text to resend; null when the failed action was not a fresh send. */
+  retryText: string | null;
+}
 
 export function ChatScreen() {
   const { persona, messages, memoryHealthy, orchestrator, refreshState, runDreamNow } = useApp();
@@ -20,20 +43,39 @@ export function ChatScreen() {
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState<Message | null>(null);
   const [editDraft, setEditDraft] = useState('');
+  const [failure, setFailure] = useState<SendFailure | null>(null);
 
-  const send = async () => {
-    const text = input.trim();
-    if (!text || busy) return;
+  const send = async (raw?: string) => {
+    const text = (raw ?? input).trim();
+    if (!text || busy || !orchestrator) return;
+    setFailure(null);
     setInput('');
-    if (!orchestrator) return;
     setBusy(true);
     setStreaming('');
     try {
       await orchestrator.send(text, { onToken: partial => setStreaming(partial) });
       await refreshState();
+    } catch (e) {
+      if (isStopError(e)) {
+        // Stopping is intentional: show whatever streamed, never an error.
+        await refreshState().catch(() => undefined);
+        return;
+      }
+      // The orchestrator drops the half-written user turn, so retrying the same
+      // text appends exactly one user message.
+      setFailure({ message: readableSendError(e), retryText: text });
     } finally {
       setStreaming(null);
       setBusy(false);
+    }
+  };
+
+  const stopGenerating = async () => {
+    if (!orchestrator) return;
+    try {
+      await orchestrator.stop();
+    } catch {
+      // The promise from send() settles with whatever streamed; nothing to do.
     }
   };
 
@@ -53,11 +95,18 @@ export function ChatScreen() {
         {
           text: '重新生成',
           onPress: async () => {
+            setFailure(null);
             setBusy(true);
             setStreaming('');
             try {
               await orchestrator.regenerate(m.id, { onToken: p => setStreaming(p) });
               await refreshState();
+            } catch (e) {
+              if (isStopError(e)) {
+                await refreshState().catch(() => undefined);
+              } else {
+                setFailure({ message: readableSendError(e), retryText: null });
+              }
             } finally {
               setStreaming(null);
               setBusy(false);
@@ -137,6 +186,23 @@ export function ChatScreen() {
         )}
       />
 
+      {failure && (
+        <View style={styles.errorRow} testID="chat-send-error">
+          <Text style={styles.errorText}>{failure.message}</Text>
+          {failure.retryText !== null && (
+            <TouchableOpacity
+              onPress={() => send(failure.retryText ?? undefined)}
+              disabled={busy}
+              style={styles.errorBtn}>
+              <Text style={styles.errorRetry}>重试</Text>
+            </TouchableOpacity>
+          )}
+          <TouchableOpacity onPress={() => setFailure(null)} style={styles.errorBtn}>
+            <Text style={styles.muted}>关闭</Text>
+          </TouchableOpacity>
+        </View>
+      )}
+
       <View style={styles.inputRow}>
         <TextInput
           style={styles.input}
@@ -148,11 +214,17 @@ export function ChatScreen() {
             setInput(t);
             orchestrator?.onInputChange(t);
           }}
-          onSubmitEditing={send}
+          onSubmitEditing={() => send()}
         />
-        <TouchableOpacity onPress={send} disabled={busy} style={styles.send}>
-          <Text style={styles.text}>{busy ? '…' : '发送'}</Text>
-        </TouchableOpacity>
+        {busy ? (
+          <TouchableOpacity onPress={stopGenerating} style={styles.stop}>
+            <Text style={styles.stopText}>停止</Text>
+          </TouchableOpacity>
+        ) : (
+          <TouchableOpacity onPress={() => send()} style={styles.send}>
+            <Text style={styles.text}>发送</Text>
+          </TouchableOpacity>
+        )}
       </View>
 
       <Modal visible={!!editing} transparent animationType="fade">
@@ -193,6 +265,12 @@ const styles = StyleSheet.create({
   inputRow: { flexDirection: 'row', padding: 8, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: '#262a34' },
   input: { flex: 1, color: '#eee', backgroundColor: '#1c1f26', borderRadius: 20, paddingHorizontal: 14, paddingVertical: 8 },
   send: { justifyContent: 'center', paddingHorizontal: 14 },
+  stop: { justifyContent: 'center', paddingHorizontal: 14 },
+  stopText: { color: '#f2b880', fontSize: 15, fontWeight: '600' },
+  errorRow: { flexDirection: 'row', alignItems: 'center', gap: 10, marginHorizontal: 10, marginBottom: 6, padding: 10, borderRadius: 10, backgroundColor: '#3a2027', borderWidth: StyleSheet.hairlineWidth, borderColor: '#7a3b47' },
+  errorText: { flex: 1, color: '#f5b8c1', fontSize: 13, lineHeight: 18 },
+  errorBtn: { paddingHorizontal: 8, paddingVertical: 4 },
+  errorRetry: { color: '#f5b8c1', fontSize: 13, fontWeight: '600' },
   modalBg: { flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'center', padding: 20 },
   modalCard: { backgroundColor: '#1c1f26', borderRadius: 14, padding: 16 },
   modalTitle: { color: '#eee', fontSize: 16, fontWeight: '600', marginBottom: 10 },

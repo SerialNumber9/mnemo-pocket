@@ -1,4 +1,4 @@
-import type { InferenceEngine } from '../inference/InferenceEngine';
+import type { CompletionResult, InferenceEngine } from '../inference/InferenceEngine';
 import { EpisodicStore, type Capsule } from '../memory/episodicStore';
 import { FactStore } from '../memory/factStore';
 import { MessageStore, type Message } from '../memory/messageStore';
@@ -20,6 +20,19 @@ export interface SendResult {
   recalled: Capsule[];
   ttftMs: number;
   decodeTps: number;
+  /** True when the user pressed stop: the reply is the partial streamed text. */
+  stopped?: boolean;
+}
+
+/**
+ * Thrown when the user stops a send before any token arrived. There is nothing
+ * to persist, but the UI must not render this as a failure.
+ */
+export class SendStoppedError extends Error {
+  constructor() {
+    super('Generation stopped');
+    this.name = 'SendStoppedError';
+  }
 }
 
 const DEFAULT_FOREGROUND_WAIT_MS = 2000;
@@ -54,6 +67,12 @@ function defaultTimeOfDay(now = new Date()): string {
 export class ChatOrchestrator {
   private prefetcher: Prefetcher<Capsule[]>;
   private kvWarmPersonaId: string | null = null;
+  /**
+   * True once the user pressed stop for the current send/regenerate. Used to
+   * tell a user-initiated abort (which keeps the streamed prefix as the reply)
+   * apart from a genuine inference error (which propagates to the UI).
+   */
+  private stopRequested = false;
 
   constructor(
     private deps: {
@@ -155,11 +174,26 @@ export class ChatOrchestrator {
   async send(text: string, opts: SendOptions = {}): Promise<SendResult> {
     const clean = text.trim();
     if (!clean) throw new Error('Empty message');
+    this.stopRequested = false;
     await this.acquireForeground(opts.waitForBackgroundMs ?? DEFAULT_FOREGROUND_WAIT_MS);
+    if (this.stopRequested) {
+      // Stopped while still waiting for the model: nothing was written.
+      this.deps.mutex.releaseForeground();
+      throw new SendStoppedError();
+    }
 
     const userMsg = await this.deps.messages.append(this.deps.personaId, 'user', clean);
     try {
       return await this.generateReply(userMsg, opts);
+    } catch (e) {
+      // Stopping is not a failure: keep the user's turn so history reflects
+      // what was actually said, and let the UI suppress the error.
+      if (e instanceof SendStoppedError) throw e;
+      // A failed send must not leave a half turn in history: drop the user
+      // message just appended so a retry re-sends the same text and ends with
+      // exactly one user turn, not two.
+      await this.deps.messages.remove(userMsg.id).catch(() => undefined);
+      throw e;
     } finally {
       this.deps.mutex.releaseForeground();
     }
@@ -167,6 +201,7 @@ export class ChatOrchestrator {
 
   /** Regenerates the assistant reply for the latest user message. */
   async regenerate(assistantMsgId: string, opts: SendOptions = {}): Promise<SendResult> {
+    this.stopRequested = false;
     await this.acquireForeground(opts.waitForBackgroundMs ?? DEFAULT_FOREGROUND_WAIT_MS);
     try {
       await this.deps.messages.remove(assistantMsgId);
@@ -194,6 +229,9 @@ export class ChatOrchestrator {
   }
 
   async stop(): Promise<void> {
+    // Mark the abort first: some engines reject the in-flight completion when
+    // stopped, and generateReply must treat that as a user stop, not an error.
+    this.stopRequested = true;
     await this.deps.engine.stop();
   }
 
@@ -251,15 +289,35 @@ export class ChatOrchestrator {
     const t0 = Date.now();
     let ttftMs = 0;
     let acc = '';
-    const res = await engine.complete({
-      prompt: assembled.prompt,
-      maxTokens: assembled.maxOutput,
-      onToken: tok => {
-        if (!ttftMs) ttftMs = Date.now() - t0;
-        acc += tok;
-        opts.onToken?.(acc, tok);
-      },
-    });
+    let res: CompletionResult;
+    try {
+      res = await engine.complete({
+        prompt: assembled.prompt,
+        maxTokens: assembled.maxOutput,
+        onToken: tok => {
+          if (!ttftMs) ttftMs = Date.now() - t0;
+          acc += tok;
+          opts.onToken?.(acc, tok);
+        },
+      });
+    } catch (e) {
+      // The user pressed stop and the engine rejected instead of returning the
+      // partial text. Keep what streamed; the user's turn stays in history.
+      if (!this.stopRequested) throw e;
+      if (!acc.trim()) {
+        await messages.remove(userMsg.id).catch(() => undefined);
+        throw new SendStoppedError();
+      }
+      const partial = await messages.append(personaId, 'assistant', acc.trim());
+      return {
+        userMessage: userMsg,
+        assistantMessage: partial,
+        recalled,
+        ttftMs: ttftMs || Date.now() - t0,
+        decodeTps: 0,
+        stopped: true,
+      };
+    }
     if (!ttftMs) ttftMs = Date.now() - t0;
 
     // 4. Persist Zone A KV snapshot once if configured and not yet saved
@@ -274,6 +332,11 @@ export class ChatOrchestrator {
     }
 
     const replyText = (res.text || acc).trim();
+    if (!replyText && this.stopRequested) {
+      // Stopped before the first token: nothing to keep, so drop the turn too.
+      await messages.remove(userMsg.id).catch(() => undefined);
+      throw new SendStoppedError();
+    }
     const assistantMsg = await messages.append(personaId, 'assistant', replyText);
     return {
       userMessage: userMsg,
@@ -281,6 +344,7 @@ export class ChatOrchestrator {
       recalled,
       ttftMs,
       decodeTps: res.decodeTps,
+      ...(this.stopRequested ? { stopped: true } : {}),
     };
   }
 }
