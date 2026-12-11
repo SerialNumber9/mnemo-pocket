@@ -4,6 +4,7 @@ import { profileDevice, rssBudgetBytes, TIERS, type DeviceTier, type TierProfile
 import { BackgroundDreamer, type DreamReport } from '../../core/extraction/dreamer';
 import type { InferenceEngine } from '../../core/inference/InferenceEngine';
 import { MockInferenceEngine } from '../../core/inference/mockEngine';
+import { SwitchingInferenceEngine } from '../../core/inference/switchingEngine';
 import { EpisodicStore } from '../../core/memory/episodicStore';
 import { FactStore, type FactNode } from '../../core/memory/factStore';
 import { MessageStore, type Message } from '../../core/memory/messageStore';
@@ -52,9 +53,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [downloadStates, setDownloadStates] = useState<Record<string, DownloadState>>({});
   const [useRealEngine, setUseRealEngine] = useState(false);
 
-  const mockEngine = useMemo<InferenceEngine>(() => new MockInferenceEngine(), []);
-  const realEngine = useMemo<InferenceEngine>(() => new LlamaEngine(), []);
-  const engine: InferenceEngine = useRealEngine ? realEngine : mockEngine;
+  const mockEngine = useMemo(() => new MockInferenceEngine(), []);
+  const realEngine = useMemo(() => new LlamaEngine(), []);
+  const engine = useMemo<SwitchingInferenceEngine>(() => new SwitchingInferenceEngine(mockEngine), [mockEngine]);
   const mutex = useMemo(() => new ResourceMutex(), []);
   const [stores, setStores] = useState<{
     personas: PersonaStore;
@@ -116,6 +117,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             tier: TIERS[tierOverride ?? profileDevice(dev).tier],
             deviceTier: tierOverride ?? profileDevice(dev).tier,
           });
+          engine.setTarget(realEngine);
           if (alive) setUseRealEngine(true);
         } catch {
           // Keep the mock engine when a downloaded file is missing or unusable.
@@ -178,6 +180,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       appSub.remove();
       trimUnsub();
       coordinator?.dispose();
+      engine.setTarget(mockEngine);
       realEngine.unload().catch(() => undefined);
     };
   }, [engine, mockEngine, realEngine, mutex, tierOverride]);
