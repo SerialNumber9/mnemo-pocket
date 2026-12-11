@@ -12,6 +12,9 @@ import { TouchableOpacity } from 'react-native';
 import { ModelHubScreen } from '../src/ui/screens/ModelHubScreen';
 import { useApp, type AppRuntime } from '../src/ui/context/AppContext';
 
+// RN renderer startup in a fresh worktree can exceed Jest's 5s default.
+jest.setTimeout(15000);
+
 const mockUseApp = jest.fn();
 jest.mock('../src/ui/context/AppContext', () => ({
   useApp: (...args: unknown[]) => mockUseApp(...args),
