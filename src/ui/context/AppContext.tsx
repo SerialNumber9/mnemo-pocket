@@ -14,7 +14,14 @@ import { TriggerStore } from '../../core/memory/triggerStore';
 import { ChatOrchestrator } from '../../core/orchestrator/chatOrchestrator';
 import { ResourceMutex } from '../../core/runtime/resourceMutex';
 import { getAndroidDeviceInfo, getAndroidPowerState, subscribeTrimMemory, type AndroidDeviceSnapshot } from '../../platform/androidDevice';
-import { bindEngineModels, createBackgroundModelHooks, resolveEnginePaths } from '../../platform/engineBinding';
+import {
+  bindEngineModels,
+  createBackgroundModelHooks,
+  resolveEnginePaths,
+  type BackgroundModelHooks,
+  type EngineBindingOptions,
+  type EngineModelPaths,
+} from '../../platform/engineBinding';
 import { LlamaEngine } from '../../platform/llamaEngine';
 import { nativeDownloadBridge } from '../../platform/modelDownloadBridge';
 import { ModelDownloadCoordinator, type DownloadState } from '../../platform/modelDownload';
@@ -42,6 +49,15 @@ export interface AppRuntime {
 
 const Ctx = createContext<AppRuntime | null>(null);
 
+/** Stable key for the model paths a tier currently resolves to. */
+function bindingSignature(tierId: DeviceTier, paths: EngineModelPaths): string {
+  return [tierId, paths.foreground ?? '', paths.background ?? '', paths.embedding ?? ''].join('|');
+}
+
+function installedSignature(fileNames: string[]): string {
+  return [...fileNames].sort().join('|');
+}
+
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [ready, setReady] = useState(false);
   const [persona, setPersona] = useState<Persona | null>(null);
@@ -66,6 +82,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const deviceRef = useRef<AndroidDeviceSnapshot | null>(null);
   const coordinatorRef = useRef<ModelDownloadCoordinator | null>(null);
   const orchestratorRef = useRef<ChatOrchestrator | null>(null);
+  // Rebuilt whenever a tier binding succeeds so the dreamer's swap hooks point
+  // at the freshly bound paths; the dreamer itself calls through the ref.
+  const backgroundHooksRef = useRef<BackgroundModelHooks | undefined>(undefined);
+  const backgroundHooksSigRef = useRef<string | null>(null);
+  const bindingSigRef = useRef<string | null>(null);
+  // The real foreground file currently loaded, or null while the mock is bound.
+  const loadedForegroundRef = useRef<string | null>(null);
+  // Tier profile the loaded foreground was bound with; n_ctx/cacheType differ
+  // per tier, so a tier change must reload even when the file is the same.
+  const loadedTierRef = useRef<DeviceTier | null>(null);
   const [stores, setStores] = useState<{
     personas: PersonaStore;
     messages: MessageStore;
@@ -104,6 +130,37 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [stores]);
 
   /**
+   * (Re)builds the dreamer's background-model swap hooks for a resolved set of
+   * paths. The dreamer and orchestrator hold no hook reference themselves; they
+   * call through `backgroundHooksRef.current`, so a successful rebind swaps the
+   * hooks out from under them without rebuilding any store.
+   *
+   * The previous hooks are discarded: their `swappedIn` flag described the old
+   * engine load, while a fresh rebuild starts from the newly loaded foreground.
+   */
+  const rebuildBackgroundHooks = useCallback(
+    (paths: EngineModelPaths, opts: EngineBindingOptions) => {
+      const sig = bindingSignature(opts.deviceTier, paths);
+      if (sig === backgroundHooksSigRef.current) return;
+      const modelsDir = deviceRef.current?.modelsDir;
+      if (!modelsDir) {
+        backgroundHooksRef.current = undefined;
+        backgroundHooksSigRef.current = null;
+        return;
+      }
+      backgroundHooksRef.current = createBackgroundModelHooks(
+        realEngine,
+        paths,
+        modelsDir,
+        opts,
+        () => orchestratorRef.current?.invalidateKvWarm(),
+      );
+      backgroundHooksSigRef.current = sig;
+    },
+    [realEngine],
+  );
+
+  /**
    * Resolves GGUF paths for the active tier and hot-swaps the real engine when a
    * matching download exists. Deliberately touches only engine/tier state: the
    * DB, stores, orchestrator, and download coordinator stay untouched so a tier
@@ -129,6 +186,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         // leaving a stale real model bound to a different tier's n_ctx.
         engine.setTarget(mockEngine);
         setUseRealEngine(false);
+        backgroundHooksRef.current = undefined;
+        backgroundHooksSigRef.current = null;
+        bindingSigRef.current = bindingSignature(tierId, paths);
+        loadedForegroundRef.current = null;
+        loadedTierRef.current = null;
         return false;
       }
       try {
@@ -143,23 +205,117 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         // Reloading the model dropped the engine's KV cache; clear the
         // orchestrator's warm marker so the next reply re-loads the snapshot.
         orchestratorRef.current?.invalidateKvWarm();
+        // The old hooks closed over the previous paths and their `swappedIn`
+        // flag no longer matches the freshly loaded foreground model; rebuild
+        // them so the dreamer swaps to the new background GGUF.
+        rebuildBackgroundHooks(paths, {
+          ...paths,
+          gpu: dev.gpuAccel,
+          tier: tierProfile,
+          deviceTier: tierId,
+        });
+        bindingSigRef.current = bindingSignature(tierId, paths);
         setUseRealEngine(true);
+        loadedForegroundRef.current = paths.foreground;
+        loadedTierRef.current = tierId;
         return true;
       } catch {
         // A failed load leaves the real engine unloaded; use the mock instead.
         if (!mountedRef.current || generation !== bindGeneration.current) return false;
         engine.setTarget(mockEngine);
         setUseRealEngine(false);
+        backgroundHooksRef.current = undefined;
+        backgroundHooksSigRef.current = null;
+        bindingSigRef.current = bindingSignature(tierId, paths);
+        loadedForegroundRef.current = null;
+        loadedTierRef.current = null;
         return false;
       }
     } finally {
       mutex.releaseForeground();
     }
-  }, [engine, mockEngine, realEngine, mutex]);
+  }, [engine, mockEngine, realEngine, mutex, rebuildBackgroundHooks]);
+
+  /**
+   * Reacts to the installed model set changing (a download completed or a model
+   * was deleted). Rebinding goes through the same mutex-protected path as a
+   * manual tier switch, so an in-flight chat or dream makes the rebind a no-op
+   * that the next event or tier switch retries; nothing is queued.
+   */
+  const handleModelSetChange = useCallback(
+    async (installedFileNames: string[]): Promise<void> => {
+      const dev = deviceRef.current;
+      if (!dev) return;
+      const tierId = tierOverrideRef.current ?? profileDevice(dev).tier;
+      const tierProfile = TIERS[tierId];
+      const paths = resolveEnginePaths(installedFileNames, tierProfile);
+      const sig = bindingSignature(tierId, paths);
+      const loadedForeground = loadedForegroundRef.current;
+
+      // The engine is running a file that no longer exists: fall back to the
+      // mock immediately, drop the hooks so background extraction cannot swap
+      // the deleted model back in, and release the native context.
+      if (loadedForeground && !installedFileNames.includes(loadedForeground)) {
+        engine.setTarget(mockEngine);
+        setUseRealEngine(false);
+        loadedForegroundRef.current = null;
+        loadedTierRef.current = null;
+        backgroundHooksRef.current = undefined;
+        backgroundHooksSigRef.current = null;
+        bindingSigRef.current = sig;
+        orchestratorRef.current?.invalidateKvWarm();
+        // Unloading a context mid-generation would crash llama.rn. If a dream
+        // holds it, leave the native context for the next load/unmount (which
+        // unloads first); the engine facade already points at the mock, so the
+        // deleted file is never used again.
+        if (mutex.acquireForeground()) {
+          try {
+            await realEngine.unload().catch(() => undefined);
+          } finally {
+            mutex.releaseForeground();
+          }
+        }
+        return;
+      }
+
+      // Only a change to this tier's fg/bg/embedding slots alters the resolved
+      // paths. The signature check collapses duplicate events (a done download
+      // emits once, then refresh() emits again with the same list).
+      if (sig === bindingSigRef.current) return;
+
+      const opts: EngineBindingOptions = {
+        ...paths,
+        gpu: dev.gpuAccel,
+        tier: tierProfile,
+        deviceTier: tierId,
+      };
+      // The foreground GGUF is unchanged and already loaded (only the
+      // background/embedding slot moved), so rebuild the swap hooks without
+      // reloading a model no one needs to unload. The mutex is still required:
+      // replacing hooks under a running dream would lose its swappedIn state.
+      if (
+        loadedForeground &&
+        loadedForeground === paths.foreground &&
+        loadedTierRef.current === tierId
+      ) {
+        if (!mutex.acquireForeground()) return;
+        try {
+          rebuildBackgroundHooks(paths, opts);
+          bindingSigRef.current = sig;
+        } finally {
+          mutex.releaseForeground();
+        }
+        return;
+      }
+      await applyTierBinding(tierId);
+    },
+    [applyTierBinding, engine, mockEngine, realEngine, mutex, rebuildBackgroundHooks],
+  );
 
   useEffect(() => {
     mountedRef.current = true;
     let alive = true;
+    let unsubscribeDownloads: (() => void) | null = null;
     (async () => {
       const dev = await getAndroidDeviceInfo();
       if (!alive) return;
@@ -174,25 +330,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (!alive) { coordinator.dispose(); return; }
       coordinatorRef.current = coordinator;
       setDownloads(coordinator);
-      const unsubscribe = coordinator.subscribe(() => {
-        setDownloadStates({ ...coordinator.statesById });
-      });
+      // Refresh once before subscribing so the startup list is the baseline: an
+      // already-installed model must not look like a fresh download event.
       await coordinator.refresh().catch(() => undefined);
-      if (!alive) { unsubscribe(); return; }
+      if (!alive) return;
+      let lastInstalledSig = installedSignature(coordinator.installed.map(m => m.fileName));
+      unsubscribeDownloads = coordinator.subscribe(() => {
+        setDownloadStates({ ...coordinator.statesById });
+        const installed = coordinator.installed.map(m => m.fileName);
+        const sig = installedSignature(installed);
+        // `refresh()` emits once with an unchanged list after each download
+        // settles; only react when something was actually added or removed so
+        // one event cannot trigger repeated rebinds.
+        if (sig === lastInstalledSig) return;
+        lastInstalledSig = sig;
+        handleModelSetChange(installed).catch(() => undefined);
+      });
 
       // Bind the initially recommended/overridden tier's model, if installed.
-      const realModelsBound = await applyTierBinding(tierOverrideRef.current);
-      const initTierId = tierOverrideRef.current ?? profileDevice(dev).tier;
-      const paths = resolveEnginePaths(
-        coordinator.installed.map(m => m.fileName),
-        TIERS[initTierId],
-      );
-      const bindingOpts = {
-        ...paths,
-        gpu: dev.gpuAccel,
-        tier: TIERS[initTierId],
-        deviceTier: initTierId,
-      };
+      // A successful binding also (re)builds the background swap hooks.
+      await applyTierBinding(tierOverrideRef.current);
 
       try {
         const db = await openMemoryCore();
@@ -208,8 +365,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         // Tier 2/3 may swap to the dedicated background GGUF for a dream; Tier 1
         // shares one model and gets no hooks. Only wire swap hooks once a real
         // GGUF is actually bound, otherwise the mock engine is in use. The
-        // orchestrator needs a forward reference because the hooks refresh the
-        // orchestrator's KV-warm flag on every reload.
+        // hooks are rebuilt on every successful rebind, so the callers below
+        // dereference `backgroundHooksRef.current` at call time instead of
+        // capturing one instance.
         const orchestrator = new ChatOrchestrator({
           personaId: DEFAULT_PERSONA_ID,
           personas,
@@ -220,18 +378,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           mutex,
           nCtx: prof.nCtx,
           snapshotDir: dev.snapshotsDir,
-          ensureForegroundModel: async () => (await backgroundHooks?.ensureForeground()) ?? false,
+          ensureForegroundModel: async () => (await backgroundHooksRef.current?.ensureForeground()) ?? false,
         });
-        const backgroundHooks =
-          realModelsBound && paths.foreground
-            ? createBackgroundModelHooks(
-                realEngine,
-                paths,
-                dev.modelsDir,
-                bindingOpts,
-                () => orchestrator.invalidateKvWarm(),
-              )
-            : undefined;
         const dreamer = new BackgroundDreamer({
           db,
           messages: msgStore,
@@ -240,8 +388,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           triggers,
           engine,
           mutex,
-          onPrepareBackgroundModel: backgroundHooks?.prepare,
-          onReleaseBackgroundModel: backgroundHooks?.release,
+          onPrepareBackgroundModel: async () => {
+            await backgroundHooksRef.current?.prepare();
+          },
+          onReleaseBackgroundModel: async () => {
+            await backgroundHooksRef.current?.release();
+          },
         });
         if (!alive) return;
         // Automatic background extraction: timer only, still gated by the
@@ -264,7 +416,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       } catch {
         // Fallback for non-native environments (e.g. Jest render test)
       } finally {
-        unsubscribe();
         if (alive) setReady(true);
       }
     })();
@@ -283,6 +434,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return () => {
       alive = false;
       mountedRef.current = false;
+      unsubscribeDownloads?.();
+      unsubscribeDownloads = null;
       appSub.remove();
       trimUnsub();
       autoDreamRef.current?.dispose();
@@ -293,7 +446,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       engine.setTarget(mockEngine);
       realEngine.unload().catch(() => undefined);
     };
-  }, [applyTierBinding, engine, mockEngine, realEngine, mutex]);
+  }, [applyTierBinding, engine, handleModelSetChange, mockEngine, realEngine, mutex, rebuildBackgroundHooks]);
 
   // Changing the tier only updates tier-derived state and re-resolves engine
   // paths; it never re-runs initialization (no DB reopen, no store rebuild).
