@@ -13,7 +13,7 @@ import { TriggerStore } from '../../core/memory/triggerStore';
 import { ChatOrchestrator } from '../../core/orchestrator/chatOrchestrator';
 import { ResourceMutex } from '../../core/runtime/resourceMutex';
 import { getAndroidDeviceInfo, getAndroidPowerState, subscribeTrimMemory, type AndroidDeviceSnapshot } from '../../platform/androidDevice';
-import { bindEngineModels, resolveEnginePaths } from '../../platform/engineBinding';
+import { bindEngineModels, createBackgroundModelHooks, resolveEnginePaths } from '../../platform/engineBinding';
 import { LlamaEngine } from '../../platform/llamaEngine';
 import { nativeDownloadBridge } from '../../platform/modelDownloadBridge';
 import { ModelDownloadCoordinator, type DownloadState } from '../../platform/modelDownload';
@@ -109,15 +109,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         coordinator.installed.map(m => m.fileName),
         TIERS[tierOverride ?? profileDevice(dev).tier],
       );
+      const bindingOpts = {
+        ...paths,
+        gpu: dev.gpuAccel,
+        tier: TIERS[tierOverride ?? profileDevice(dev).tier],
+        deviceTier: tierOverride ?? profileDevice(dev).tier,
+      };
+      let realModelsBound = false;
       if (paths.foreground && mutex.acquireForeground()) {
         try {
-          await bindEngineModels(realEngine, paths, dev.modelsDir, {
-            ...paths,
-            gpu: dev.gpuAccel,
-            tier: TIERS[tierOverride ?? profileDevice(dev).tier],
-            deviceTier: tierOverride ?? profileDevice(dev).tier,
-          });
+          await bindEngineModels(realEngine, paths, dev.modelsDir, bindingOpts);
           engine.setTarget(realEngine);
+          realModelsBound = true;
           if (alive) setUseRealEngine(true);
         } catch {
           // Keep the mock engine when a downloaded file is missing or unusable.
@@ -137,6 +140,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         await personas.ensureDefault();
 
         const prof = profileDevice(dev);
+        // Tier 2/3 may swap to the dedicated background GGUF for a dream; Tier 1
+        // shares one model and gets no hooks. Only wire swap hooks once a real
+        // GGUF is actually bound, otherwise the mock engine is in use. The
+        // orchestrator needs a forward reference because the hooks refresh the
+        // orchestrator's KV-warm flag on every reload.
         const orchestrator = new ChatOrchestrator({
           personaId: DEFAULT_PERSONA_ID,
           personas,
@@ -147,7 +155,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           mutex,
           nCtx: prof.nCtx,
           snapshotDir: dev.snapshotsDir,
+          ensureForegroundModel: async () => (await backgroundHooks?.ensureForeground()) ?? false,
         });
+        const backgroundHooks =
+          realModelsBound && paths.foreground
+            ? createBackgroundModelHooks(
+                realEngine,
+                paths,
+                dev.modelsDir,
+                bindingOpts,
+                () => orchestrator.invalidateKvWarm(),
+              )
+            : undefined;
         const dreamer = new BackgroundDreamer({
           db,
           messages: msgStore,
@@ -156,6 +175,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           triggers,
           engine,
           mutex,
+          onPrepareBackgroundModel: backgroundHooks?.prepare,
+          onReleaseBackgroundModel: backgroundHooks?.release,
         });
         setStores({ personas, messages: msgStore, facts, episodic, triggers, dreamer, orchestrator });
       } catch {

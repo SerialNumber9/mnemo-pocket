@@ -79,7 +79,12 @@ export class BackgroundDreamer {
         return { ...EMPTY_REPORT, skippedReason: 'mutex_denied' };
       }
 
-      await this.deps.onPrepareBackgroundModel?.();
+      // Swap foreground -> background GGUF *under* the background lock. Each
+      // engine reload is declared to the mutex so a concurrent chat request
+      // waits for it instead of calling stop() on a context being released.
+      if (!(await this.prepareBackgroundModel())) {
+        return { ...EMPTY_REPORT, skippedReason: 'preempted' };
+      }
 
       const transcript = pendingMsgs.map(m => `${m.role === 'user' ? '用户' : '角色'}: ${m.content}`).join('\n');
       const prompt =
@@ -149,8 +154,47 @@ export class BackgroundDreamer {
         precomputedTriggers,
       };
     } finally {
-      await this.deps.onReleaseBackgroundModel?.();
-      this.deps.mutex.releaseBackground();
+      // Restore the foreground model before dropping the lock: the next chat
+      // may arrive immediately, and a shared engine must never keep the
+      // background GGUF resident in the foreground phase. Always release the
+      // mutex even if the restore throws, so chat cannot be wedged.
+      try {
+        await this.releaseBackgroundModel();
+      } finally {
+        this.deps.mutex.releaseBackground();
+      }
+    }
+  }
+
+  /**
+   * Swaps the engine to the background GGUF. Returns false when a chat request
+   * arrived before the swap could start, so the foreground model is untouched.
+   */
+  private async prepareBackgroundModel(): Promise<boolean> {
+    if (!this.deps.onPrepareBackgroundModel) return true;
+    if (this.yieldToForeground()) return false;
+    const settle = this.deps.mutex.beginEngineReload();
+    try {
+      await this.deps.onPrepareBackgroundModel();
+    } finally {
+      settle();
+    }
+    return true;
+  }
+
+  /**
+   * Restores the foreground GGUF before the mutex is released. Skipped when a
+   * chat request is already waiting: it will load the foreground model itself,
+   * and reloading here would only delay it.
+   */
+  private async releaseBackgroundModel(): Promise<void> {
+    if (!this.deps.onReleaseBackgroundModel) return;
+    if (this.yieldToForeground()) return;
+    const settle = this.deps.mutex.beginEngineReload();
+    try {
+      await this.deps.onReleaseBackgroundModel();
+    } finally {
+      settle();
     }
   }
 
