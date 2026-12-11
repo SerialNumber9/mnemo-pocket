@@ -28,7 +28,7 @@ import {
 import { getMemoryDb } from '../../platform/opSqliteDriver';
 import { useApp } from '../context/AppContext';
 
-type SubTab = 'profile' | 'episodic' | 'locked' | 'timeline' | 'mood';
+type SubTab = 'profile' | 'episodic' | 'uncertain' | 'locked' | 'timeline' | 'mood';
 
 /** Local `YYYY-MM-DD HH:mm` — RN/Hermes ships no reliable Intl in every build. */
 export function formatOccurredAt(ts: number): string {
@@ -69,6 +69,7 @@ export function MemoryInspectorScreen({ deps }: { deps?: Partial<MemoryArchiveDe
   const [draft, setDraft] = useState('');
   const [timeline, setTimeline] = useState<{ title: string; nodes: FactNode[] } | null>(null);
   const [episodic, setEpisodic] = useState<EpisodicMemory[]>([]);
+  const [uncertainFacts, setUncertainFacts] = useState<FactNode[]>([]);
   const [lockedFacts, setLockedFacts] = useState<FactNode[]>([]);
 
   // The runtime exposes no episodic store; the shared memory-core driver is
@@ -83,6 +84,11 @@ export function MemoryInspectorScreen({ deps }: { deps?: Partial<MemoryArchiveDe
     setEpisodic(await episodicStore.list(DEFAULT_PERSONA_ID));
   }, [episodicStore]);
 
+  const loadUncertain = useCallback(async () => {
+    if (!facts) return;
+    setUncertainFacts(await facts.listUncertain(DEFAULT_PERSONA_ID));
+  }, [facts]);
+
   const loadLocked = useCallback(async () => {
     if (!facts) return;
     setLockedFacts(await facts.listLocked(DEFAULT_PERSONA_ID));
@@ -90,8 +96,9 @@ export function MemoryInspectorScreen({ deps }: { deps?: Partial<MemoryArchiveDe
 
   useEffect(() => {
     loadEpisodic().catch(() => undefined);
+    loadUncertain().catch(() => undefined);
     loadLocked().catch(() => undefined);
-  }, [loadEpisodic, loadLocked]);
+  }, [loadEpisodic, loadUncertain, loadLocked]);
   const [archiveBusy, setArchiveBusy] = useState(false);
   const [archiveMessage, setArchiveMessage] = useState<string | null>(null);
   const [importOpen, setImportOpen] = useState(false);
@@ -203,16 +210,40 @@ export function MemoryInspectorScreen({ deps }: { deps?: Partial<MemoryArchiveDe
     await refreshState();
   };
 
+  const confirmFact = async (f: FactNode) => {
+    if (!facts) return;
+    try {
+      await facts.confirmUncertain(f.id);
+      await refreshState();
+    } catch (e) {
+      Alert.alert('无法采纳', errorMessage(e));
+    }
+    await loadUncertain();
+  };
+
+  const discardFact = async (f: FactNode) => {
+    if (!facts) return;
+    try {
+      await facts.discardUncertain(f.id);
+    } catch (e) {
+      Alert.alert('无法丢弃', errorMessage(e));
+    }
+    await loadUncertain();
+  };
+
+  const uncertainTabs: [SubTab, string][] = [
+    ['profile', '有效画像'],
+    ['episodic', '情景胶囊'],
+    ['uncertain', `待确认${uncertainFacts.length ? ` (${uncertainFacts.length})` : ''}`],
+    ['locked', '已锁定'],
+    ['timeline', '演变时间线'],
+    ['mood', '情绪仪表盘'],
+  ];
+
   return (
     <View style={styles.root}>
       <View style={styles.subTabs}>
-        {([
-          ['profile', '有效画像'],
-          ['episodic', '情景胶囊'],
-          ['locked', '已锁定'],
-          ['timeline', '演变时间线'],
-          ['mood', '情绪仪表盘'],
-        ] as [SubTab, string][]).map(([k, label]) => (
+        {uncertainTabs.map(([k, label]) => (
           <TouchableOpacity key={k} onPress={() => setSub(k)} style={[styles.subTab, sub === k && styles.subTabActive]}>
             <Text style={[styles.subText, sub === k && styles.subTextActive]}>{label}</Text>
           </TouchableOpacity>
@@ -275,6 +306,31 @@ export function MemoryInspectorScreen({ deps }: { deps?: Partial<MemoryArchiveDe
                 <View style={styles.actionRow}>
                   <TouchableOpacity onPress={() => deleteEpisodic(m)}>
                     <Text style={styles.danger}>删除</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+            ))
+          )
+        )}
+
+        {sub === 'uncertain' && (
+          uncertainFacts.length === 0 ? (
+            <Text style={styles.empty}>暂无待确认的事实。低置信度的冲突提议会出现在这里。</Text>
+          ) : (
+            uncertainFacts.map(f => (
+              <View key={f.id} style={styles.card}>
+                <Text style={styles.key}>{f.entity}.{f.attribute}</Text>
+                <Text style={styles.val}>{f.value}</Text>
+                <Text style={styles.meta}>
+                  置信度 {(f.confidence * 100).toFixed(0)}% · 低于自动覆盖阈值，待你决定
+                  {f.causalContext ? ` · ${f.causalContext}` : ''}
+                </Text>
+                <View style={styles.actionRow}>
+                  <TouchableOpacity onPress={() => confirmFact(f)}>
+                    <Text style={styles.link}>采纳</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity onPress={() => discardFact(f)}>
+                    <Text style={styles.danger}>丢弃</Text>
                   </TouchableOpacity>
                 </View>
               </View>
