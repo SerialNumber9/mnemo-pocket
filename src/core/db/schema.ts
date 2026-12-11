@@ -98,6 +98,21 @@ export const MIGRATIONS: Migration[] = [
       )`,
     ],
   },
+  {
+    // Records which model/dimension produced the vectors currently in
+    // episodic_vec. Vectors from a different embedding model live in a
+    // different space, so distances against the new model's queries are
+    // meaningless; the writer clears the index instead of mixing them.
+    version: 2,
+    statements: [
+      `CREATE TABLE IF NOT EXISTS embedding_meta (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        model TEXT NOT NULL,
+        dim INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      )`,
+    ],
+  },
 ];
 
 export async function migrate(db: SqlDriver, opts: { vec: boolean }): Promise<number> {
