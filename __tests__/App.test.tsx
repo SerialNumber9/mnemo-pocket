@@ -10,9 +10,24 @@
  */
 import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
+import { Text, TouchableOpacity } from 'react-native';
 import App from '../App';
 
 const MODELS_DIR = '/data/user/0/com.mnemopocket/files/models';
+
+// Native SafeAreaProvider withholds children until insets are measured, which
+// never happens in Jest. Render through so the tab tree is observable.
+jest.mock('react-native-safe-area-context', () => {
+  const ReactActual = require('react');
+  const { View } = require('react-native');
+  return {
+    SafeAreaProvider: ({ children }: { children: React.ReactNode }) =>
+      ReactActual.createElement(View, null, children),
+    SafeAreaView: ({ children, ...props }: { children: React.ReactNode }) =>
+      ReactActual.createElement(View, props, children),
+    useSafeAreaInsets: () => ({ top: 0, right: 0, bottom: 0, left: 0 }),
+  };
+});
 
 jest.mock('../src/platform/androidDevice', () => ({
   getAndroidDeviceInfo: jest.fn(async () => ({
@@ -80,6 +95,85 @@ const { nativeDownloadBridge } = jest.requireMock('../src/platform/modelDownload
 beforeEach(() => {
   jest.clearAllMocks();
 });
+
+type TestNode = ReactTestRenderer.ReactTestInstance;
+
+function textOf(instance: TestNode): string {
+  const render = (value: unknown): string => {
+    if (typeof value === 'string' || typeof value === 'number') return String(value);
+    if (Array.isArray(value)) return value.map(render).join('');
+    const node = value as TestNode;
+    if (node && typeof node === 'object' && 'children' in node && 'type' in node) {
+      return (node.children ?? []).map(render).join('');
+    }
+    return '';
+  };
+  return render(instance.children);
+}
+
+function allTexts(tree: ReactTestRenderer.ReactTestRenderer): string {
+  return tree.root.findAllByType(Text).map(textOf).join('\n');
+}
+
+/** Screen names are stubbed to null, so screens are tracked by tab press. */
+function pressTab(tree: ReactTestRenderer.ReactTestRenderer, label: string) {
+  const tab = tree.root
+    .findAll(n => {
+      const type = n.type as any;
+      return type === TouchableOpacity || type?.displayName === 'TouchableOpacity';
+    })
+    .find(node => textOf(node) === label);
+  if (!tab) throw new Error(`tab not found: ${label}`);
+  return tab;
+}
+
+test(
+  'demo-mode banner sits on the chat tab only and clears once dismissed',
+  async () => {
+    let tree!: ReactTestRenderer.ReactTestRenderer;
+    await ReactTestRenderer.act(async () => {
+      tree = ReactTestRenderer.create(<App />);
+    });
+
+    // Fresh app: mock engine is bound, so the onboarding banner is on the chat tab.
+    // The mocked 12 GiB device profiles to Tier-3 after the 0.5 GiB tolerance.
+    expect(allTexts(tree)).toContain('演示模式：尚未加载本地模型');
+    expect(allTexts(tree)).toContain('Tier-3');
+
+    // Leaving the chat tab hides it; returning shows it again.
+    await ReactTestRenderer.act(async () => {
+      pressTab(tree, '模型').props.onPress();
+    });
+    expect(allTexts(tree)).not.toContain('演示模式：尚未加载本地模型');
+
+    await ReactTestRenderer.act(async () => {
+      pressTab(tree, '对话').props.onPress();
+    });
+    expect(allTexts(tree)).toContain('演示模式：尚未加载本地模型');
+
+    // Dismissing is session-wide: it stays hidden after another tab round-trip.
+    const dismiss = tree.root.findAll(
+      n => n.props?.accessibilityLabel === '关闭演示模式提示',
+    )[0];
+    await ReactTestRenderer.act(async () => {
+      dismiss.props.onPress();
+    });
+    expect(allTexts(tree)).not.toContain('演示模式：尚未加载本地模型');
+
+    await ReactTestRenderer.act(async () => {
+      pressTab(tree, '模型').props.onPress();
+    });
+    await ReactTestRenderer.act(async () => {
+      pressTab(tree, '对话').props.onPress();
+    });
+    expect(allTexts(tree)).not.toContain('演示模式：尚未加载本地模型');
+
+    await ReactTestRenderer.act(async () => {
+      tree.unmount();
+    });
+  },
+  15000,
+);
 
 test(
   'renders correctly without looping or waiting on native model initialization',
