@@ -58,6 +58,16 @@ export class ResourceMutex {
     return true;
   }
 
+  /**
+   * Manual debug trigger: skips background grace period & battery gate,
+   * but still enforces strict mutual exclusion with foreground/background holders.
+   */
+  acquireBackgroundForced(): boolean {
+    if (this.holder !== 'none') return false;
+    this.holder = 'background';
+    return true;
+  }
+
   releaseBackground(): void {
     if (this.holder === 'background') this.holder = 'none';
   }

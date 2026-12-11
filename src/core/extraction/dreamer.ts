@@ -44,10 +44,13 @@ export class BackgroundDreamer {
    * Runs one extraction cycle. Pass `force = true` for a manual debug trigger
    * (skips the 60s background grace period; foreground/background exclusion always applies).
    */
-  async run(personaId: string, power: PowerState, _opts: { force?: boolean } = {}): Promise<DreamReport> {
-    // `force` only skips the 60s background grace period; it must still respect
-    // the foreground/background mutex so both models are never live at once.
-    if (!this.deps.mutex.acquireBackground(power)) {
+  async run(personaId: string, power: PowerState, opts: { force?: boolean } = {}): Promise<DreamReport> {
+    // `force` skips the 60s background grace period & battery gate, while still
+    // enforcing foreground/background mutual exclusion so both models never overlap.
+    const acquired = opts.force
+      ? this.deps.mutex.acquireBackgroundForced()
+      : this.deps.mutex.acquireBackground(power);
+    if (!acquired) {
       return { skippedReason: 'mutex_denied', processedMessages: 0, facts: [], episodicId: null, triggerId: null, precomputedTriggers: 0 };
     }
 

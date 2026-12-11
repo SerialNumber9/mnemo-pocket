@@ -146,10 +146,11 @@ describe('M2-M4 bug regressions', () => {
 
   it('never lets forced extraction overlap a foreground chat request', async () => {
     const { orchestrator, dreamer, mutex } = await setup();
-    mutex.setPhase('background');
+    mutex.acquireForeground();
 
     const report = await dreamer.run(DEFAULT_PERSONA_ID, { charging: true, batteryLevel: 1 }, { force: true });
     expect(report.skippedReason).toBe('mutex_denied');
+    mutex.releaseForeground();
     await expect(orchestrator.send('hello')).resolves.toMatchObject({
       userMessage: { content: 'hello' },
     });
@@ -208,5 +209,21 @@ describe('M2-M4 bug regressions', () => {
     expect(report.precomputedTriggers).toBe(1);
     expect((await triggers.listDueReady(DEFAULT_PERSONA_ID)).map(t => t.id)).toEqual(['t1']);
     expect((await triggers.listPending(DEFAULT_PERSONA_ID)).map(t => t.id)).toEqual([]);
+  });
+
+  it('allows forced dream when idle in foreground, but blocks while foreground holds mutex', async () => {
+    const { dreamer, messages, mutex } = await setup();
+    await messages.append(DEFAULT_PERSONA_ID, 'user', '测试手动整理记忆');
+
+    // Foreground busy → forced dream still denied
+    mutex.acquireForeground();
+    const blocked = await dreamer.run(DEFAULT_PERSONA_ID, { charging: false, batteryLevel: 0.1 }, { force: true });
+    expect(blocked.skippedReason).toBe('mutex_denied');
+
+    // Foreground idle (still active phase) → forced dream succeeds and releases mutex
+    mutex.releaseForeground();
+    const ok = await dreamer.run(DEFAULT_PERSONA_ID, { charging: false, batteryLevel: 0.1 }, { force: true });
+    expect(ok.processedMessages).toBe(1);
+    expect(mutex.current).toBe('none');
   });
 });
