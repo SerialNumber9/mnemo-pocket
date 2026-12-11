@@ -35,6 +35,6 @@ npm run android
 ## 里程碑
 
 - [x] M1 工程骨架与记忆内核（schema、冲突覆写、半衰期检索、单测）
-- [ ] M2 llama.rn 推理、分档、KV 快照、预取接线
-- [ ] M3 后台提取管线、情绪状态机、Android WorkManager
-- [ ] M4 记忆检查器 UI、低内存降级
+- [x] M2 对话编排器、KV 快照、输入预取、Android 硬件分档与测速
+- [x] M3 后台提取管线（BackgroundDreamer）、情绪状态机、主动触达队列
+- [x] M4 记忆检查器 UI、模型中心、Android `onTrimMemory` 降级保护

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { StatusBar, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
+import { AppProvider } from './src/ui/context/AppContext';
 import { ChatScreen } from './src/ui/screens/ChatScreen';
 import { MemoryInspectorScreen } from './src/ui/screens/MemoryInspectorScreen';
 import { ModelHubScreen } from './src/ui/screens/ModelHubScreen';
@@ -16,21 +17,23 @@ function App() {
   const [tab, setTab] = useState<Tab>('chat');
   return (
     <SafeAreaProvider>
-      <StatusBar barStyle="light-content" />
-      <SafeAreaView style={styles.root}>
-        <View style={styles.body}>
-          {tab === 'chat' && <ChatScreen />}
-          {tab === 'memory' && <MemoryInspectorScreen />}
-          {tab === 'models' && <ModelHubScreen />}
-        </View>
-        <View style={styles.tabs}>
-          {TABS.map(t => (
-            <TouchableOpacity key={t.key} style={styles.tab} onPress={() => setTab(t.key)}>
-              <Text style={[styles.tabText, tab === t.key && styles.tabActive]}>{t.label}</Text>
-            </TouchableOpacity>
-          ))}
-        </View>
-      </SafeAreaView>
+      <AppProvider>
+        <StatusBar barStyle="light-content" />
+        <SafeAreaView style={styles.root}>
+          <View style={styles.body}>
+            {tab === 'chat' && <ChatScreen />}
+            {tab === 'memory' && <MemoryInspectorScreen />}
+            {tab === 'models' && <ModelHubScreen />}
+          </View>
+          <View style={styles.tabs}>
+            {TABS.map(t => (
+              <TouchableOpacity key={t.key} style={styles.tab} onPress={() => setTab(t.key)}>
+                <Text style={[styles.tabText, tab === t.key && styles.tabActive]}>{t.label}</Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+        </SafeAreaView>
+      </AppProvider>
     </SafeAreaProvider>
   );
 }
