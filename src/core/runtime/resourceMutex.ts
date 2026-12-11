@@ -62,7 +62,7 @@ export class ResourceMutex {
     if (this.holder === 'background') this.holder = 'none';
   }
 
-  /** onTrimMemory / didReceiveMemoryWarning: background work must abort immediately. */
+  /** Android onTrimMemory: background work must abort immediately. */
   onMemoryWarning(): Holder {
     const prev = this.holder;
     if (prev === 'background') this.holder = 'none';

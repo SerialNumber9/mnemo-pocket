@@ -34,8 +34,7 @@ llama.cpp 只能复用**未改变的前缀** KV。原 §6.1 顺序为 `A(人设+
 
 ## P2 — 平台 / 产品风险 [待决]
 
-10. **iOS 后台限制**：`BGProcessingTask` 由系统调度，无法保证「后台 60 s 后」执行，且后台内存上限远低于前台，加载 2B 模型很可能被 jetsam 杀掉。建议 iOS 端以「充电+锁屏夜间批处理」为主，或在 App 回到前台空闲时做提取。
-11. **模型命名不一致**：文中混用 `Qwen3.5 Unredacted-MAX` 与 `abliterated-MAX`；另外 abliterated（去对齐）模型在 App Store / Google Play 审核与内容政策上有风险，建议保留可替换的官方模型档位。
-12. **Tier-1 与目标平台矛盾**：目标平台写「推荐 8GB+」，而 Tier-1 定义为 `RAM ≤ 8GB`，即大多数 8GB 机型会落在最低档。建议确认 8GB 机是否应进入 Tier-2（2B Q4_K_M ≈ 1.1 GB 完全可行）。
-13. **向量检索按 persona 过滤**：`vec0` KNN 不支持预过滤，当前实现为 over-fetch(k=30)+join。多人设场景建议在 vec0 中使用 `persona_id` partition key 列。
-14. **embedding 模型的加载时机**：bge-small-zh 需常驻以支撑 300ms 预取，需计入前台内存预算（~100MB）。
+10. **模型命名不一致**：文中混用 `Qwen3.5 Unredacted-MAX` 与 `abliterated-MAX`；另外 abliterated（去对齐）模型在应用商店审核与内容政策上有风险，建议保留可替换的官方模型档位。
+11. **Tier-1 与目标平台矛盾**：目标平台写「推荐 8GB+」，而 Tier-1 定义为 `RAM ≤ 8GB`，即大多数 8GB 机型会落在最低档。建议确认 8GB 机是否应进入 Tier-2（2B Q4_K_M ≈ 1.1 GB 完全可行）。
+12. **向量检索按 persona 过滤**：`vec0` KNN 不支持预过滤，当前实现为 over-fetch(k=30)+join。多人设场景建议在 vec0 中使用 `persona_id` partition key 列。
+13. **embedding 模型的加载时机**：bge-small-zh 需常驻以支撑 300ms 预取，需计入前台内存预算（~100MB）。

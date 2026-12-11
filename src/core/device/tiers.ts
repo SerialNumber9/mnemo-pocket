@@ -2,7 +2,7 @@ export type DeviceTier = 1 | 2 | 3;
 
 export interface DeviceInfo {
   totalRamBytes: number;
-  gpuAccel: boolean; // Metal / Vulkan / OpenCL usable by llama.cpp
+  gpuAccel: boolean; // Vulkan / OpenCL usable by llama.cpp
   flagshipSoc?: boolean;
 }
 

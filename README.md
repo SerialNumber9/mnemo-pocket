@@ -29,12 +29,12 @@ src/
 npm install
 npm run test:core     # 记忆内核单元测试 (Node + better-sqlite3)
 npm run typecheck
-npm run android       # 或 npm run ios（需先 cd ios && pod install）
+npm run android
 ```
 
 ## 里程碑
 
 - [x] M1 工程骨架与记忆内核（schema、冲突覆写、半衰期检索、单测）
 - [ ] M2 llama.rn 推理、分档、KV 快照、预取接线
-- [ ] M3 后台提取管线、情绪状态机、WorkManager/BGTask
+- [ ] M3 后台提取管线、情绪状态机、Android WorkManager
 - [ ] M4 记忆检查器 UI、低内存降级

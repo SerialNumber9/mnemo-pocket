@@ -3,7 +3,7 @@
 * **文档版本**: `v1.0.0-MVP`
 * **适用引擎**: Google Antigravity / AI 辅助编程工作流
 * **关联参考**: `mobile_local_llm_reference.md`
-* **目标平台**: iOS (16.0+) & Android (11 / API 30+, 推荐 8GB+ RAM)
+* **目标平台**: Android (11 / API 30+, 推荐 8GB+ RAM)
 
 ---
 
@@ -18,8 +18,8 @@
 | **冷启动人设加载 TTFT** | `≤ 800 ms` | 命中 UFS 闪存 `KV Session Snapshot` (`mmap` 加载) 时的首字响应延迟 |
 | **连续对话 TTFT** | `≤ 450 ms` | 命中 RAM 滑动窗口 KV Cache + 输入期异步预取完成后的首字延迟 |
 | **记忆预取检索耗时** | `≤ 50 ms` | 用户输入停顿 `300ms` 触发的 `op-sqlite` (`FTS5` + `sqlite-vec`) 混合检索 |
-| **生成吞吐量 (Decode Speed)** | `≥ 15 tokens/s` (中端机)<br>`≥ 28 tokens/s` (旗舰机) | 基于 `Qwen3.5 Unredacted-MAX` 对应设备档位模型，开启 GPU/Metal 加速 |
-| **内存安全水位 (OOM 防护)** | 峰值 RSS `< 设备物理内存 × 55%` | 触发系统低内存警告（`onTrimMemory` / `didReceiveMemoryWarning`）时立即释放后台模型与缓存 |
+| **生成吞吐量 (Decode Speed)** | `≥ 15 tokens/s` (中端机)<br>`≥ 28 tokens/s` (旗舰机) | 基于 `Qwen3.5 Unredacted-MAX` 对应设备档位模型，开启 GPU/Vulkan 加速 |
+| **内存安全水位 (OOM 防护)** | 峰值 RSS `< 设备物理内存 × 55%` | 触发系统低内存警告（`onTrimMemory`）时立即释放后台模型与缓存 |
 | **隐私安全红线** | **零网络遥测与对话上传** | 除用户主动触发从 Hugging Face 下载 GGUF 模型权重外，所有推理、向量化与存储均在本地沙盒完成 |
 
 ---
@@ -42,7 +42,7 @@
                      |                    |                    |
         +------------v------+   +---------v---------+   +------v--------------+
         |  Inference Engine |   |  Memory Kernel    |   |  Background Worker  |
-        |    (llama.rn)     |   |   (op-sqlite)     |   | (WorkMgr / BGTask)  |
+        |    (llama.rn)     |   |   (op-sqlite)     |   |   (WorkManager)     |
         +-------------------+   +-------------------+   +---------------------+
         | - Foreground LLM  |   | - State Graph     |   | - 0.8B/2B Extractor |
         | - KV Session mmap |   | - FTS5 + vec      |   | - Conflict Resolver |
@@ -61,7 +61,7 @@ App 首次启动时读取 `TotalRAM` 与 `SoC 型号/GPU 支持度`，自动匹�
 
 | 设备档位 | 硬件判定条件 | 前台主对话模型 | 后台静默记忆模型 | 上下文窗口 (`n_ctx`) | KV 量化 (`cache_type`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Tier-1 (入门/低内存)** | `RAM ≤ 8GB` 或 无 Vulkan/Metal 支持 | `Qwen3.5-0.8B` (`Q8_0`, ~800MB) | 复用前台 `0.8B` (分时互斥锁) | `3072` | `q8_0` |
+| **Tier-1 (入门/低内存)** | `RAM ≤ 8GB` 或 无 Vulkan/OpenCL 支持 | `Qwen3.5-0.8B` (`Q8_0`, ~800MB) | 复用前台 `0.8B` (分时互斥锁) | `3072` | `q8_0` |
 | **Tier-2 (主流中端)** | `8GB < RAM ≤ 12GB` 且支持 GPU 加速 | `Qwen3.5-2B` (`Q8_0`, ~2.0GB) | `Qwen3.5-0.8B` (`Q8_0`, ~800MB) | `4096` | `q8_0` |
 | **Tier-3 (旗舰高配)** | `RAM > 12GB` (16GB/24GB) 且旗舰 SoC | `Qwen3.5-4B` (`Q8_0`, ~4.2GB) | `Qwen3.5-2B` (`Q8_0`, ~2.0GB) | `4096` / `8192` | `q8_0` |
 
@@ -281,6 +281,6 @@ $$\text{Score}(m) = \left(0.65 \cdot S_{\text{vec}}(m) + 0.35 \cdot S_{\text{bm2
   * 实现 Zone A/B 固定前缀的 `saveSession` / `loadSession` KV 磁盘快照缓存与输入期 `300ms` 异步预取。
 * **Milestone 3: 动态人格与后台反思闭环 (Persona & Background Dreaming)**
   * 接入 `0.8B` / `2B` 后台 JSON 结构化记忆提取管线与情绪状态机更新。
-  * 配置 `WorkManager` / `BGProcessingTask` 后台定时触发器，实现未完结事件主动推送与预计算 KV 秒回。
+  * 配置 `WorkManager` 后台定时触发器，实现未完结事件主动推送与预计算 KV 秒回。
 * **Milestone 4: 记忆可视化 UI 与端侧调优 (UI & Optimization)**
   * 完成记忆图谱检查器（有效状态/过期历史时间线）与低内存 `onTrimMemory` 降级保护。
