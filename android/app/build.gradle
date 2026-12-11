@@ -72,6 +72,90 @@ def enableProguardInReleaseBuilds = false
  */
 def jscFlavor = 'io.github.react-native-community:jsc-android:2026004.+'
 
+/**
+ * Release signing configuration.
+ *
+ * The canonical file is `android/keystore.properties` (the Gradle root project here is
+ * `android/`, so this is `rootProject.file("keystore.properties")`).
+ * Expected keys: storeFile, storePassword, keyAlias, keyPassword.
+ *
+ * Every value can be overridden by an environment variable, which wins over the file:
+ *   MNEMO_KEYSTORE_FILE, MNEMO_KEYSTORE_PASSWORD, MNEMO_KEY_ALIAS, MNEMO_KEY_PASSWORD
+ * Relative `storeFile` / MNEMO_KEYSTORE_FILE paths are resolved against android/app/
+ * (the same rule as `storeFile file(...)` in the debug config), so a keystore kept in
+ * android/app/ can be referenced by bare file name.
+ *
+ * There is deliberately NO fallback to the debug signing config: a release build
+ * without a complete signing configuration fails (see the task graph check below).
+ * Debug builds never use any of this; `signingConfigs.debug` is untouched.
+ */
+def keystorePropertiesFile = rootProject.file("keystore.properties")
+def keystoreProperties = new Properties()
+// Only read the file when it exists; a debug build never requires it.
+if (keystorePropertiesFile.exists()) {
+    keystorePropertiesFile.withInputStream { keystoreProperties.load(it) }
+}
+
+def signingValue = { String envName, String propertyName ->
+    def envValue = System.getenv(envName)
+    if (envValue != null && !envValue.trim().isEmpty()) {
+        return envValue.trim()
+    }
+    def fileValue = keystoreProperties.getProperty(propertyName)
+    if (fileValue != null && !fileValue.trim().isEmpty()) {
+        return fileValue.trim()
+    }
+    return null
+}
+
+def releaseStoreFile = signingValue("MNEMO_KEYSTORE_FILE", "storeFile")
+def releaseStorePassword = signingValue("MNEMO_KEYSTORE_PASSWORD", "storePassword")
+def releaseKeyAlias = signingValue("MNEMO_KEY_ALIAS", "keyAlias")
+def releaseKeyPassword = signingValue("MNEMO_KEY_PASSWORD", "keyPassword")
+
+// Resolve the keystore path the same way `storeFile file(...)` would (relative paths
+// are relative to android/app/). A path from the environment may be absolute.
+def releaseStoreFileResolved = releaseStoreFile != null ? file(releaseStoreFile) : null
+
+def hasReleaseSigning =
+    releaseStoreFileResolved != null &&
+    releaseStorePassword != null &&
+    releaseKeyAlias != null &&
+    releaseKeyPassword != null
+
+// Fail fast, before any task runs, when a release APK/AAB is requested without a
+// complete signing configuration. We key on packaging/assembly task names (including
+// per-ABI split tasks such as packageReleaseArm64-v8a) rather than on any task whose
+// name merely contains "release", so `lintRelease`, `testReleaseUnitTest`, etc. still
+// run without a keystore. Debug-only builds never match these task names.
+def appProject = project
+gradle.taskGraph.whenReady { graph ->
+    def needsReleaseSigning = graph.allTasks.any { task ->
+        task.project.path == appProject.path &&
+            task.name ==~ /(?i)^(assemble|bundle|install|package|sign).*release.*/
+    }
+    if (!needsReleaseSigning) {
+        return
+    }
+    if (!hasReleaseSigning) {
+        throw new GradleException(
+            "Missing release signing configuration.\n" +
+            "Create ${keystorePropertiesFile} with storeFile, storePassword, keyAlias and keyPassword,\n" +
+            "or set MNEMO_KEYSTORE_FILE, MNEMO_KEYSTORE_PASSWORD, MNEMO_KEY_ALIAS and MNEMO_KEY_PASSWORD.\n" +
+            "Refusing to fall back to the debug keystore for a release build."
+        )
+    }
+    if (!releaseStoreFileResolved.exists()) {
+        throw new GradleException(
+            "Release keystore not found: ${releaseStoreFileResolved}\n" +
+            "Check storeFile in ${keystorePropertiesFile} (relative paths are resolved against android/app/)\n" +
+            "or set MNEMO_KEYSTORE_FILE to the absolute path of the keystore."
+        )
+    }
+}
+
+def appVersionName = "1.0"
+
 android {
     ndkVersion rootProject.ext.ndkVersion
     buildToolsVersion rootProject.ext.buildToolsVersion
@@ -83,7 +167,7 @@ android {
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 1
-        versionName "1.0"
+        versionName appVersionName
     }
     signingConfigs {
         debug {
@@ -92,17 +176,66 @@ android {
             keyAlias 'androiddebugkey'
             keyPassword 'android'
         }
+        // Populated only when a complete configuration is available. When it is not,
+        // no `signingConfig` is assigned to the release build type and the task-graph
+        // guard above fails the build instead of silently using the debug key.
+        if (hasReleaseSigning) {
+            release {
+                storeFile releaseStoreFileResolved
+                storePassword releaseStorePassword
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
+            }
+        }
+    }
+    // Split release APKs by ABI instead of shipping every native library in one APK.
+    // `universalApk true` additionally produces a fat APK for channels that require a
+    // single artifact.
+    splits {
+        abi {
+            enable true
+            universalApk true
+            reset()
+            include 'arm64-v8a', 'armeabi-v7a', 'x86_64'
+        }
     }
     buildTypes {
         debug {
             signingConfig signingConfigs.debug
         }
         release {
-            // Caution! In production, you need to generate your own keystore file.
-            // see https://reactnative.dev/docs/signed-apk-android.
-            signingConfig signingConfigs.debug
+            // Signed from android/keystore.properties (or MNEMO_* env vars); never
+            // from the debug keystore. See the guard near the top of this file.
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
             minifyEnabled enableProguardInReleaseBuilds
             proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
+        }
+    }
+}
+
+/**
+ * Name release APKs by app name, version, ABI and build type, e.g.
+ *   MnemoPocket-1.0-arm64-v8a-release.apk
+ * The universal APK carries no ABI filter, so it is named
+ *   MnemoPocket-1.0-universal-release.apk
+ *
+ * This uses the androidComponents Variant API rather than the deprecated
+ * `applicationVariants.all` legacy API: the latter is removed or deprecated in
+ * AGP 9 (this project resolves AGP 9.2.1 through the React Native Gradle plugin),
+ * while `onVariants { output.outputFileName }` is supported on AGP 7.4 through 9.x.
+ */
+androidComponents {
+    onVariants(selector().withBuildType("release")) { variant ->
+        variant.outputs.each { output ->
+            def abi = output.filters.find {
+                it.filterType.toString() == "ABI"
+            }?.identifier
+            def abiSuffix = abi != null ? abi : "universal"
+            output.outputFileName.set(
+                "MnemoPocket-${appVersionName}-${abiSuffix}-${variant.buildType}.apk"
+            )
         }
     }
 }
