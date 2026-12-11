@@ -114,6 +114,67 @@ class MnemoDeviceModule(private val reactCtx: ReactApplicationContext) :
   @ReactMethod
   fun removeListeners(count: Int) {}
 
+  /** True when [path] is an existing file inside this app's private files directory. */
+  @ReactMethod
+  fun fileExists(path: String, promise: Promise) {
+    try {
+      val safe = resolveAppPrivate(path)
+      promise.resolve(safe.isFile)
+    } catch (e: Exception) {
+      promise.reject("ARCHIVE_FS_ERR", e)
+    }
+  }
+
+  /** Creates [path] (and parents) as a directory inside app-private storage. */
+  @ReactMethod
+  fun makeDirs(path: String, promise: Promise) {
+    try {
+      val safe = resolveAppPrivate(path)
+      if (!safe.isDirectory && !safe.mkdirs()) {
+        throw IllegalStateException("无法创建目录：${safe.absolutePath}")
+      }
+      promise.resolve(null)
+    } catch (e: Exception) {
+      promise.reject("ARCHIVE_FS_ERR", e)
+    }
+  }
+
+  /** Overwrites [path] with UTF-8 [contents]; parents must exist already. */
+  @ReactMethod
+  fun writeTextFile(path: String, contents: String, promise: Promise) {
+    try {
+      val safe = resolveAppPrivate(path)
+      safe.writeText(contents, Charsets.UTF_8)
+      promise.resolve(null)
+    } catch (e: Exception) {
+      promise.reject("ARCHIVE_FS_ERR", e)
+    }
+  }
+
+  @ReactMethod
+  fun readTextFile(path: String, promise: Promise) {
+    try {
+      val safe = resolveAppPrivate(path)
+      promise.resolve(safe.readText(Charsets.UTF_8))
+    } catch (e: Exception) {
+      promise.reject("ARCHIVE_FS_ERR", e)
+    }
+  }
+
+  /**
+   * Resolves a user-supplied path and refuses anything outside `filesDir`.
+   * The UI only ever shows app-private paths, but this guards a hand-typed
+   * path from reading/writing elsewhere in the sandbox (or the models dir).
+   */
+  private fun resolveAppPrivate(path: String): File {
+    val root = reactCtx.filesDir.canonicalFile
+    val target = File(path).canonicalFile
+    if (target != root && !target.path.startsWith(root.path + File.separator)) {
+      throw SecurityException("路径必须位于应用私有目录内")
+    }
+    return target
+  }
+
   override fun onTrimMemory(level: Int) {
     if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
       reactCtx

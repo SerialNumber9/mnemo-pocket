@@ -9,9 +9,23 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import type { SqlDriver } from '../../core/db/SqlDriver';
 import { EpisodicStore, type EpisodicMemory } from '../../core/memory/episodicStore';
 import type { FactNode } from '../../core/memory/factStore';
+import {
+  exportMemory as defaultExportMemory,
+  importMemory as defaultImportMemory,
+  type ImportSummary,
+  type MemoryArchive,
+} from '../../core/memory/memoryArchive';
 import { DEFAULT_PERSONA_ID, moodLabelFromValence } from '../../core/memory/personaStore';
+import {
+  nativeArchiveFileSystem,
+  readArchiveFile,
+  writeArchiveFile,
+  type ArchiveFileSystem,
+} from '../../platform/memoryArchiveFile';
+import { getMemoryDb } from '../../platform/opSqliteDriver';
 import { useApp } from '../context/AppContext';
 
 type SubTab = 'profile' | 'episodic' | 'locked' | 'timeline' | 'mood';
@@ -23,8 +37,33 @@ export function formatOccurredAt(ts: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-export function MemoryInspectorScreen() {
-  const { persona, validFacts, facts, refreshState } = useApp();
+/**
+ * Injectable side of the backup actions, so the screen is testable without the
+ * native FS or a real DB. Production callers use the defaults.
+ */
+export interface MemoryArchiveDeps {
+  getDb: () => SqlDriver | null;
+  exportMemory: (db: SqlDriver, personaId: string) => Promise<MemoryArchive>;
+  importMemory: (db: SqlDriver, archive: MemoryArchive) => Promise<ImportSummary>;
+  writeArchive: (archive: MemoryArchive) => Promise<string>;
+  readArchive: (path: string) => Promise<MemoryArchive>;
+}
+
+function errorMessage(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+function summaryText(s: ImportSummary): string {
+  return (
+    `导入完成：事实 新增 ${s.factsAdded} / 跳过 ${s.factsSkipped}，` +
+    `情景 新增 ${s.episodicAdded} / 跳过 ${s.episodicSkipped}，` +
+    `触发器 新增 ${s.triggersAdded} / 跳过 ${s.triggersSkipped}，` +
+    `人设 新增 ${s.personasAdded} / 跳过 ${s.personasSkipped}`
+  );
+}
+
+export function MemoryInspectorScreen({ deps }: { deps?: Partial<MemoryArchiveDeps> } = {}) {
+  const { persona, validFacts, facts, device, refreshState } = useApp();
   const [sub, setSub] = useState<SubTab>('profile');
   const [editing, setEditing] = useState<FactNode | null>(null);
   const [draft, setDraft] = useState('');
@@ -53,6 +92,64 @@ export function MemoryInspectorScreen() {
     loadEpisodic().catch(() => undefined);
     loadLocked().catch(() => undefined);
   }, [loadEpisodic, loadLocked]);
+  const [archiveBusy, setArchiveBusy] = useState(false);
+  const [archiveMessage, setArchiveMessage] = useState<string | null>(null);
+  const [importOpen, setImportOpen] = useState(false);
+  const [importPath, setImportPath] = useState('');
+
+  const fs: ArchiveFileSystem = nativeArchiveFileSystem;
+  const actions: MemoryArchiveDeps = {
+    getDb: deps?.getDb ?? getMemoryDb,
+    exportMemory: deps?.exportMemory ?? defaultExportMemory,
+    importMemory: deps?.importMemory ?? defaultImportMemory,
+    writeArchive:
+      deps?.writeArchive ??
+      (archive => {
+        if (!device?.modelsDir) throw new Error('设备存储路径尚未就绪');
+        return writeArchiveFile(archive, { fs, modelsDir: device.modelsDir }).then(r => r.path);
+      }),
+    readArchive: deps?.readArchive ?? (path => readArchiveFile(path, fs)),
+  };
+
+  const exportArchive = async () => {
+    const db = actions.getDb();
+    if (!db) {
+      setArchiveMessage('记忆库尚未就绪，请稍后再试');
+      return;
+    }
+    setArchiveBusy(true);
+    setArchiveMessage(null);
+    try {
+      const archive = await actions.exportMemory(db, DEFAULT_PERSONA_ID);
+      const path = await actions.writeArchive(archive);
+      setArchiveMessage(`已导出到：${path}`);
+    } catch (e) {
+      setArchiveMessage(`导出失败：${errorMessage(e)}`);
+    } finally {
+      setArchiveBusy(false);
+    }
+  };
+
+  const importArchive = async () => {
+    const db = actions.getDb();
+    if (!db) {
+      setArchiveMessage('记忆库尚未就绪，请稍后再试');
+      return;
+    }
+    setArchiveBusy(true);
+    setArchiveMessage(null);
+    try {
+      const archive = await actions.readArchive(importPath.trim());
+      const summary = await actions.importMemory(db, archive);
+      setArchiveMessage(summaryText(summary));
+      setImportOpen(false);
+      await refreshState();
+    } catch (e) {
+      setArchiveMessage(`导入失败：${errorMessage(e)}`);
+    } finally {
+      setArchiveBusy(false);
+    }
+  };
 
   const openHistory = async (f: FactNode) => {
     if (!facts) return;
@@ -123,6 +220,19 @@ export function MemoryInspectorScreen() {
       </View>
 
       <ScrollView contentContainerStyle={styles.body}>
+        <View style={styles.card}>
+          <Text style={styles.sectionTitle}>备份与迁移</Text>
+          <View style={styles.modalRow}>
+            <TouchableOpacity onPress={exportArchive} disabled={archiveBusy}>
+              <Text style={[styles.link, archiveBusy && styles.disabled]}>导出记忆</Text>
+            </TouchableOpacity>
+            <TouchableOpacity onPress={() => setImportOpen(true)} disabled={archiveBusy}>
+              <Text style={[styles.link, archiveBusy && styles.disabled]}>导入记忆</Text>
+            </TouchableOpacity>
+          </View>
+          {archiveMessage ? <Text style={styles.meta}>{archiveMessage}</Text> : null}
+        </View>
+
         {sub === 'profile' && (
           validFacts.length === 0 ? (
             <Text style={styles.empty}>暂无结构化记忆，聊天后点击「整理记忆」即可生成。</Text>
@@ -249,6 +359,36 @@ export function MemoryInspectorScreen() {
           </View>
         </View>
       </Modal>
+
+      <Modal
+        visible={importOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setImportOpen(false)}>
+        <View style={styles.modalBg}>
+          <View style={styles.modalCard}>
+            <Text style={styles.sectionTitle}>导入记忆</Text>
+            <Text style={styles.meta}>粘贴导出文件的完整路径（Android 不支持弹窗输入）。</Text>
+            <TextInput
+              style={styles.input}
+              value={importPath}
+              onChangeText={setImportPath}
+              placeholder="/data/user/0/com.mnemopocket/files/exports/mnemo-export-....json"
+              placeholderTextColor="#555"
+              autoCapitalize="none"
+              autoCorrect={false}
+            />
+            <View style={styles.modalRow}>
+              <TouchableOpacity onPress={() => setImportOpen(false)} disabled={archiveBusy}>
+                <Text style={styles.meta}>取消</Text>
+              </TouchableOpacity>
+              <TouchableOpacity onPress={importArchive} disabled={archiveBusy}>
+                <Text style={[styles.link, archiveBusy && styles.disabled]}>开始导入</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }
@@ -285,6 +425,7 @@ const styles = StyleSheet.create({
   link: { color: '#e8c3ff', fontSize: 13 },
   danger: { color: '#f08a8a', fontSize: 13 },
   actionRow: { flexDirection: 'row', justifyContent: 'flex-end', gap: 18, marginTop: 2 },
+  disabled: { opacity: 0.4 },
   badge: { color: '#9fd8c0', fontSize: 12, fontWeight: '600' },
   sectionTitle: { color: '#eee', fontSize: 15, fontWeight: '600', marginBottom: 6 },
   meterWrap: { gap: 4, marginVertical: 4 },
