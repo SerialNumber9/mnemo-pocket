@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   FlatList,
@@ -10,7 +10,8 @@ import {
   View,
 } from 'react-native';
 import type { Message } from '../../core/memory/messageStore';
-import { moodLabelFromValence } from '../../core/memory/personaStore';
+import { DEFAULT_PERSONA_ID, moodLabelFromValence } from '../../core/memory/personaStore';
+import { TriggerStore, type ProactiveTrigger } from '../../core/memory/triggerStore';
 import { SendStoppedError } from '../../core/orchestrator/chatOrchestrator';
 import { useApp } from '../context/AppContext';
 
@@ -37,13 +38,63 @@ interface SendFailure {
 }
 
 export function ChatScreen() {
-  const { persona, messages, memoryHealthy, orchestrator, refreshState, runDreamNow } = useApp();
+  const { persona, messages, memoryHealthy, orchestrator, refreshState, runDreamNow, facts } = useApp();
   const [input, setInput] = useState('');
   const [streaming, setStreaming] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState<Message | null>(null);
   const [editDraft, setEditDraft] = useState('');
   const [failure, setFailure] = useState<SendFailure | null>(null);
+  const [activeTrigger, setActiveTrigger] = useState<ProactiveTrigger | null>(null);
+
+  // TriggerStore has no internal cache and reads/writes only the shared DB, so
+  // constructing one over FactStore's read-only driver is safe. AppContext does
+  // not expose its trigger store; this mirrors how the Memory Inspector reaches
+  // episodic storage through `facts.database`.
+  const triggerStore = useMemo(
+    () => (facts ? new TriggerStore(facts.database) : null),
+    [facts],
+  );
+
+  // Ids the user already resolved this session. `markStatus` can fail (DB busy,
+  // app closing), so this keeps a refreshState from popping the same card again.
+  const handledTriggerIds = useRef<Set<string>>(new Set());
+
+  const refreshTriggers = useCallback(async () => {
+    if (!triggerStore) {
+      setActiveTrigger(null);
+      return;
+    }
+    try {
+      const due = await triggerStore.listDueReady(DEFAULT_PERSONA_ID);
+      setActiveTrigger(due.find(t => !handledTriggerIds.current.has(t.id)) ?? null);
+    } catch {
+      // A transient read failure should not clear a card the user is reading.
+    }
+  }, [triggerStore]);
+
+  // Runs on mount and whenever messages change, i.e. after every refreshState
+  // (send, regenerate, edit, dream) and on the next foreground state refresh.
+  // One card at a time: listDueReady is ordered by trigger_at, so the earliest
+  // unresolved trigger wins and the next appears once this one is resolved.
+  useEffect(() => {
+    refreshTriggers();
+  }, [refreshTriggers, messages]);
+
+  const resolveTrigger = async (trigger: ProactiveTrigger, status: 'sent' | 'dismissed') => {
+    // Mark locally first so a concurrent refresh (messages changing mid-await)
+    // never re-renders the card we are closing.
+    handledTriggerIds.current.add(trigger.id);
+    setActiveTrigger(null);
+    if (triggerStore) {
+      try {
+        await triggerStore.markStatus(trigger.id, status);
+      } catch {
+        // Local guard already prevents this session from showing it again.
+      }
+    }
+    await refreshTriggers();
+  };
 
   const send = async (raw?: string) => {
     const text = (raw ?? input).trim();
@@ -171,6 +222,26 @@ export function ChatScreen() {
         </View>
       </View>
 
+      {activeTrigger && (
+        <View style={styles.triggerCard} testID="proactive-trigger-card">
+          <TouchableOpacity
+            activeOpacity={0.85}
+            onPress={() => resolveTrigger(activeTrigger, 'sent')}
+            style={styles.triggerMain}>
+            <Text style={styles.triggerLabel}>主动关怀</Text>
+            <Text style={styles.triggerText}>
+              {activeTrigger.precomputedMessage ?? activeTrigger.eventSummary}
+            </Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            onPress={() => resolveTrigger(activeTrigger, 'dismissed')}
+            style={styles.triggerClose}
+            testID="proactive-trigger-dismiss">
+            <Text style={styles.triggerCloseText}>关闭</Text>
+          </TouchableOpacity>
+        </View>
+      )}
+
       <FlatList
         style={styles.flex}
         contentContainerStyle={styles.listPad}
@@ -258,6 +329,12 @@ const styles = StyleSheet.create({
   headerText: { color: '#eee', fontSize: 16, fontWeight: '500' },
   dreamBtn: { paddingHorizontal: 10, paddingVertical: 4, borderRadius: 12, backgroundColor: '#23262e' },
   dreamText: { color: '#c4b5fd', fontSize: 12 },
+  triggerCard: { flexDirection: 'row', alignItems: 'center', marginHorizontal: 10, marginTop: 8, paddingLeft: 12, paddingRight: 6, paddingVertical: 10, borderRadius: 12, backgroundColor: '#23262e', borderWidth: StyleSheet.hairlineWidth, borderColor: '#3a3f4d' },
+  triggerMain: { flex: 1 },
+  triggerLabel: { color: '#9fd8c0', fontSize: 11, letterSpacing: 1, marginBottom: 3 },
+  triggerText: { color: '#eee', fontSize: 14, lineHeight: 20 },
+  triggerClose: { paddingHorizontal: 8, paddingVertical: 4 },
+  triggerCloseText: { color: '#888', fontSize: 13 },
   bubble: { marginVertical: 4, padding: 10, borderRadius: 12, maxWidth: '82%' },
   user: { alignSelf: 'flex-end', backgroundColor: '#3a2f55' },
   bot: { alignSelf: 'flex-start', backgroundColor: '#23262e' },
