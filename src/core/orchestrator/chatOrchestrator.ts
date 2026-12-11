@@ -69,7 +69,12 @@ export class ChatOrchestrator {
     }
 
     const userMsg = await this.deps.messages.append(this.deps.personaId, 'user', clean);
-    return this.generateReply(userMsg, opts);
+    try {
+      return await this.generateReply(userMsg, opts);
+    } catch (e) {
+      this.deps.mutex.releaseForeground();
+      throw e;
+    }
   }
 
   /** Regenerates the assistant reply for the latest user message. */
@@ -81,7 +86,12 @@ export class ChatOrchestrator {
     if (!this.deps.mutex.acquireForeground()) {
       throw new Error('Background extraction is active; retry shortly');
     }
-    return this.generateReply(lastUser, opts);
+    try {
+      return await this.generateReply(lastUser, opts);
+    } catch (e) {
+      this.deps.mutex.releaseForeground();
+      throw e;
+    }
   }
 
   async editReply(assistantMsgId: string, newContent: string): Promise<void> {

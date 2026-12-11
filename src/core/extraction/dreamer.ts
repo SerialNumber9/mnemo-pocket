@@ -41,11 +41,13 @@ export class BackgroundDreamer {
   ) {}
 
   /**
-   * Runs one extraction cycle. Pass `force = true` for manual debug trigger
-   * (bypasses the 60s background grace period, still enforces non-overlap).
+   * Runs one extraction cycle. Pass `force = true` for a manual debug trigger
+   * (skips the 60s background grace period; foreground/background exclusion always applies).
    */
-  async run(personaId: string, power: PowerState, opts: { force?: boolean } = {}): Promise<DreamReport> {
-    if (!opts.force && !this.deps.mutex.acquireBackground(power)) {
+  async run(personaId: string, power: PowerState, _opts: { force?: boolean } = {}): Promise<DreamReport> {
+    // `force` only skips the 60s background grace period; it must still respect
+    // the foreground/background mutex so both models are never live at once.
+    if (!this.deps.mutex.acquireBackground(power)) {
       return { skippedReason: 'mutex_denied', processedMessages: 0, facts: [], episodicId: null, triggerId: null, precomputedTriggers: 0 };
     }
 
@@ -104,7 +106,7 @@ export class BackgroundDreamer {
       };
     } finally {
       await this.deps.onReleaseBackgroundModel?.();
-      if (!opts.force) this.deps.mutex.releaseBackground();
+      this.deps.mutex.releaseBackground();
     }
   }
 }
