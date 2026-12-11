@@ -73,6 +73,19 @@ export interface EpisodicInput {
   occurredAt?: number;
 }
 
+/** Read model for the Memory Inspector's episodic list. */
+export interface EpisodicMemory {
+  id: string;
+  capsule: string;
+  rawSnippet: string | null;
+  importance: number;
+  halfLifeDays: number;
+  accessCount: number;
+  occurredAt: number;
+}
+
+const DEFAULT_LIST_LIMIT = 100;
+
 export class EpisodicStore {
   private vecUsable: boolean;
   private sourceChecked = false;
@@ -167,6 +180,41 @@ export class EpisodicStore {
   /** Spec §7: "mark as important" pins the half-life to 365 days. */
   async pin(id: string): Promise<void> {
     await this.db.execute('UPDATE episodic_memories SET decay_half_life_days = 365 WHERE id = ?', [id]);
+  }
+
+  /** Newest first — feeds the Memory Inspector's episodic list. */
+  async list(personaId: string, limit = DEFAULT_LIST_LIMIT): Promise<EpisodicMemory[]> {
+    const { rows } = await this.db.execute(
+      `SELECT id, capsule_text, raw_snippet, importance, decay_half_life_days, access_count, occurred_at
+       FROM episodic_memories WHERE persona_id = ? ORDER BY occurred_at DESC LIMIT ?`,
+      [personaId, limit],
+    );
+    return rows.map(r => ({
+      id: r.id as string,
+      capsule: r.capsule_text as string,
+      rawSnippet: (r.raw_snippet as string) ?? null,
+      importance: r.importance as number,
+      halfLifeDays: r.decay_half_life_days as number,
+      accessCount: r.access_count as number,
+      occurredAt: r.occurred_at as number,
+    }));
+  }
+
+  /**
+   * Deletes one capsule and its index rows. The schema defines no trigger to
+   * keep FTS in sync (adds write it explicitly), so remove does too. The vec
+   * table only exists when sqlite-vec is available; tolerate its absence.
+   */
+  async remove(id: string): Promise<void> {
+    await this.db.transaction(async tx => {
+      await tx.execute('DELETE FROM episodic_memories WHERE id = ?', [id]);
+      await tx.execute('DELETE FROM episodic_fts WHERE id = ?', [id]);
+      try {
+        await tx.execute('DELETE FROM episodic_vec WHERE id = ?', [id]);
+      } catch {
+        // vec table not created (Node tests / builds without sqlite-vec)
+      }
+    });
   }
 
   /** Hybrid FTS5 + vec retrieval, Top-10 each, fused via spec §5.1 scoring → Top-K. */

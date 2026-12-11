@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Alert,
   Modal,
@@ -9,11 +9,19 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import { EpisodicStore, type EpisodicMemory } from '../../core/memory/episodicStore';
 import type { FactNode } from '../../core/memory/factStore';
 import { DEFAULT_PERSONA_ID, moodLabelFromValence } from '../../core/memory/personaStore';
 import { useApp } from '../context/AppContext';
 
-type SubTab = 'profile' | 'timeline' | 'mood';
+type SubTab = 'profile' | 'episodic' | 'locked' | 'timeline' | 'mood';
+
+/** Local `YYYY-MM-DD HH:mm` — RN/Hermes ships no reliable Intl in every build. */
+export function formatOccurredAt(ts: number): string {
+  const d = new Date(ts);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
 
 export function MemoryInspectorScreen() {
   const { persona, validFacts, facts, refreshState } = useApp();
@@ -21,6 +29,30 @@ export function MemoryInspectorScreen() {
   const [editing, setEditing] = useState<FactNode | null>(null);
   const [draft, setDraft] = useState('');
   const [timeline, setTimeline] = useState<{ title: string; nodes: FactNode[] } | null>(null);
+  const [episodic, setEpisodic] = useState<EpisodicMemory[]>([]);
+  const [lockedFacts, setLockedFacts] = useState<FactNode[]>([]);
+
+  // The runtime exposes no episodic store; the shared memory-core driver is
+  // enough to construct a read/delete-only instance (no embeddings needed).
+  const episodicStore = useMemo(
+    () => (facts ? new EpisodicStore(facts.database, { vec: false }) : null),
+    [facts],
+  );
+
+  const loadEpisodic = useCallback(async () => {
+    if (!episodicStore) return;
+    setEpisodic(await episodicStore.list(DEFAULT_PERSONA_ID));
+  }, [episodicStore]);
+
+  const loadLocked = useCallback(async () => {
+    if (!facts) return;
+    setLockedFacts(await facts.listLocked(DEFAULT_PERSONA_ID));
+  }, [facts]);
+
+  useEffect(() => {
+    loadEpisodic().catch(() => undefined);
+    loadLocked().catch(() => undefined);
+  }, [loadEpisodic, loadLocked]);
 
   const openHistory = async (f: FactNode) => {
     if (!facts) return;
@@ -33,6 +65,7 @@ export function MemoryInspectorScreen() {
     if (editing && facts && draft.trim()) {
       await facts.userEdit(DEFAULT_PERSONA_ID, editing.entity, editing.attribute, draft.trim());
       await refreshState();
+      await loadLocked();
     }
     setEditing(null);
   };
@@ -46,9 +79,31 @@ export function MemoryInspectorScreen() {
         onPress: async () => {
           await facts?.remove(f.id);
           await refreshState();
+          await loadLocked();
         },
       },
     ]);
+  };
+
+  const deleteEpisodic = (m: EpisodicMemory) => {
+    Alert.alert('删除情景胶囊', `确认删除「${m.capsule}」？`, [
+      { text: '取消', style: 'cancel' },
+      {
+        text: '删除',
+        style: 'destructive',
+        onPress: async () => {
+          await episodicStore?.remove(m.id);
+          await loadEpisodic();
+        },
+      },
+    ]);
+  };
+
+  const unlockFact = async (f: FactNode) => {
+    if (!facts) return;
+    await facts.unlock(f.id);
+    await loadLocked();
+    await refreshState();
   };
 
   return (
@@ -56,6 +111,8 @@ export function MemoryInspectorScreen() {
       <View style={styles.subTabs}>
         {([
           ['profile', '有效画像'],
+          ['episodic', '情景胶囊'],
+          ['locked', '已锁定'],
           ['timeline', '演变时间线'],
           ['mood', '情绪仪表盘'],
         ] as [SubTab, string][]).map(([k, label]) => (
@@ -91,6 +148,51 @@ export function MemoryInspectorScreen() {
                   {f.causalContext ? ` · ${f.causalContext}` : ''}
                 </Text>
               </TouchableOpacity>
+            ))
+          )
+        )}
+
+        {sub === 'episodic' && (
+          episodic.length === 0 ? (
+            <Text style={styles.empty}>暂无情景胶囊，聊天后点击「整理记忆」即可生成。</Text>
+          ) : (
+            episodic.map(m => (
+              <View key={m.id} style={styles.card}>
+                <Text style={styles.val}>{m.capsule}</Text>
+                <Text style={styles.meta}>
+                  {formatOccurredAt(m.occurredAt)} · 重要度 {(m.importance * 100).toFixed(0)}% · 召回 {m.accessCount} 次
+                </Text>
+                <View style={styles.actionRow}>
+                  <TouchableOpacity onPress={() => deleteEpisodic(m)}>
+                    <Text style={styles.danger}>删除</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+            ))
+          )
+        )}
+
+        {sub === 'locked' && (
+          lockedFacts.length === 0 ? (
+            <Text style={styles.empty}>暂无锁定的事实。手动编辑一条事实后会自动锁定。</Text>
+          ) : (
+            lockedFacts.map(f => (
+              <View key={f.id} style={styles.card}>
+                <Text style={styles.key}>{f.entity}.{f.attribute}</Text>
+                <Text style={styles.val}>{f.value}</Text>
+                <Text style={styles.meta}>
+                  置信度 {(f.confidence * 100).toFixed(0)}% · 召回 {f.accessCount} 次
+                  {f.causalContext ? ` · ${f.causalContext}` : ''}
+                </Text>
+                <View style={styles.actionRow}>
+                  <TouchableOpacity onPress={() => unlockFact(f)}>
+                    <Text style={styles.link}>解锁</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity onPress={() => deleteFact(f)}>
+                    <Text style={styles.danger}>删除</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
             ))
           )
         )}
@@ -168,10 +270,10 @@ function Meter({ label, value, max }: { label: string; value: number; max: numbe
 
 const styles = StyleSheet.create({
   root: { flex: 1 },
-  subTabs: { flexDirection: 'row', padding: 8, gap: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: '#262a34' },
-  subTab: { flex: 1, alignItems: 'center', paddingVertical: 8, borderRadius: 8, backgroundColor: '#191c22' },
+  subTabs: { flexDirection: 'row', padding: 8, gap: 4, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: '#262a34' },
+  subTab: { flex: 1, alignItems: 'center', paddingVertical: 8, paddingHorizontal: 2, borderRadius: 8, backgroundColor: '#191c22' },
   subTabActive: { backgroundColor: '#2d2640' },
-  subText: { color: '#888', fontSize: 13 },
+  subText: { color: '#888', fontSize: 11 },
   subTextActive: { color: '#e8c3ff', fontWeight: '600' },
   body: { padding: 12, gap: 10 },
   empty: { color: '#777', textAlign: 'center', marginTop: 40, fontSize: 14 },
@@ -181,6 +283,8 @@ const styles = StyleSheet.create({
   val: { color: '#eee', fontSize: 15 },
   meta: { color: '#888', fontSize: 12 },
   link: { color: '#e8c3ff', fontSize: 13 },
+  danger: { color: '#f08a8a', fontSize: 13 },
+  actionRow: { flexDirection: 'row', justifyContent: 'flex-end', gap: 18, marginTop: 2 },
   badge: { color: '#9fd8c0', fontSize: 12, fontWeight: '600' },
   sectionTitle: { color: '#eee', fontSize: 15, fontWeight: '600', marginBottom: 6 },
   meterWrap: { gap: 4, marginVertical: 4 },

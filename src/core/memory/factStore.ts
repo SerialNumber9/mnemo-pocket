@@ -60,6 +60,15 @@ const norm = (s: string) => s.trim().toLowerCase();
 export class FactStore {
   constructor(private db: SqlDriver, private now: () => number = Date.now) {}
 
+  /**
+   * The shared memory-core driver. Read-only exposure for UI screens that need
+   * another store backed by the same DB (e.g. the Memory Inspector's episodic
+   * list) without widening AppRuntime.
+   */
+  get database(): SqlDriver {
+    return this.db;
+  }
+
   async getValid(personaId: string, entity: string, attribute: string): Promise<FactNode | null> {
     const { rows } = await this.db.execute(
       `SELECT * FROM fact_nodes WHERE persona_id = ? AND entity = ? AND attribute = ? AND status = 'valid'
@@ -75,6 +84,20 @@ export class FactStore {
       [personaId],
     );
     return rows.map(toFact);
+  }
+
+  /** User-locked facts (Memory Inspector) — any status, since a lock outlives supersession. */
+  async listLocked(personaId: string): Promise<FactNode[]> {
+    const { rows } = await this.db.execute(
+      `SELECT * FROM fact_nodes WHERE persona_id = ? AND locked = 1 ORDER BY entity, attribute`,
+      [personaId],
+    );
+    return rows.map(toFact);
+  }
+
+  /** Releases a user lock so background extraction may supersede the fact again. */
+  async unlock(id: string): Promise<void> {
+    await this.db.execute('UPDATE fact_nodes SET locked = 0 WHERE id = ?', [id]);
   }
 
   /** Full supersede chain for one (entity, attribute), oldest first — feeds the history timeline UI. */
