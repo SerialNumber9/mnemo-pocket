@@ -11,6 +11,7 @@ import {
   type MemoryArchiveDeps,
 } from '../src/ui/screens/MemoryInspectorScreen';
 import { useApp, type AppRuntime } from '../src/ui/context/AppContext';
+import { ResourceMutex } from '../src/core/runtime/resourceMutex';
 import type { MemoryArchive } from '../src/core/memory/memoryArchive';
 import type { SqlDriver } from '../src/core/db/SqlDriver';
 
@@ -78,6 +79,7 @@ function runtime(overrides: Partial<AppRuntime> = {}): AppRuntime {
     runDreamNow: async () => null,
     downloads: null,
     downloadStates: {},
+    mutex: new ResourceMutex(),
     ...overrides,
   };
 }
