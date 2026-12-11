@@ -95,9 +95,75 @@ export class FactStore {
     return rows.map(toFact);
   }
 
+  /** Low-confidence contradictions awaiting a user decision (Memory Inspector). */
+  async listUncertain(personaId: string): Promise<FactNode[]> {
+    const { rows } = await this.db.execute(
+      `SELECT * FROM fact_nodes WHERE persona_id = ? AND status = 'uncertain' ORDER BY entity, attribute`,
+      [personaId],
+    );
+    return rows.map(toFact);
+  }
+
   /** Releases a user lock so background extraction may supersede the fact again. */
   async unlock(id: string): Promise<void> {
     await this.db.execute('UPDATE fact_nodes SET locked = 0 WHERE id = ?', [id]);
+  }
+
+  /**
+   * User adopts an 'uncertain' fact: it becomes the valid value and any older
+   * valid value for the same (entity, attribute) is deprecated, using the same
+   * supersede semantics as `upsert`/`userEdit`.
+   *
+   * Re-confirming an already-valid fact is a no-op (idempotent). If the current
+   * valid value is user-locked it is never overwritten — the call throws and the
+   * transaction rolls back, leaving both rows untouched.
+   */
+  async confirmUncertain(id: string): Promise<FactNode> {
+    return this.db.transaction(async tx => {
+      const { rows } = await tx.execute('SELECT * FROM fact_nodes WHERE id = ?', [id]);
+      if (!rows[0]) throw new Error(`fact not found: ${id}`);
+      const fact = toFact(rows[0]);
+      if (fact.status === 'valid') return fact;
+      if (fact.status !== 'uncertain') throw new Error(`cannot confirm a ${fact.status} fact: ${id}`);
+
+      const { rows: validRows } = await tx.execute(
+        `SELECT * FROM fact_nodes WHERE persona_id = ? AND entity = ? AND attribute = ? AND status = 'valid' AND id != ?`,
+        [fact.personaId, fact.entity, fact.attribute, id],
+      );
+      const lockedOld = validRows.map(toFact).find(f => f.locked);
+      if (lockedOld) {
+        throw new Error(`cannot confirm fact ${id}: current value ${lockedOld.id} is locked`);
+      }
+
+      await tx.execute(`UPDATE fact_nodes SET status = 'valid' WHERE id = ?`, [id]);
+      await tx.execute(
+        `UPDATE fact_nodes SET status = 'deprecated', superseded_by = ?
+         WHERE persona_id = ? AND entity = ? AND attribute = ? AND status = 'valid' AND id != ?`,
+        [id, fact.personaId, fact.entity, fact.attribute, id],
+      );
+      const r = await tx.execute('SELECT * FROM fact_nodes WHERE id = ?', [id]);
+      return toFact(r.rows[0]);
+    });
+  }
+
+  /**
+   * User rejects an 'uncertain' fact. The row is kept as 'deprecated' with no
+   * superseder: deleting it would erase the fact that the model once proposed
+   * this value, whereas a deprecated row remains visible in `history()`.
+   *
+   * Discarding an already-deprecated fact is a no-op (idempotent). A locked
+   * uncertain fact is never silently discarded.
+   */
+  async discardUncertain(id: string): Promise<void> {
+    await this.db.transaction(async tx => {
+      const { rows } = await tx.execute('SELECT * FROM fact_nodes WHERE id = ?', [id]);
+      if (!rows[0]) throw new Error(`fact not found: ${id}`);
+      const fact = toFact(rows[0]);
+      if (fact.status === 'deprecated') return;
+      if (fact.status !== 'uncertain') throw new Error(`cannot discard a ${fact.status} fact: ${id}`);
+      if (fact.locked) throw new Error(`cannot discard locked fact: ${id}`);
+      await tx.execute(`UPDATE fact_nodes SET status = 'deprecated', superseded_by = NULL WHERE id = ?`, [id]);
+    });
   }
 
   /** Full supersede chain for one (entity, attribute), oldest first — feeds the history timeline UI. */

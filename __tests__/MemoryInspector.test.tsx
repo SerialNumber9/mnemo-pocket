@@ -84,6 +84,7 @@ function runtime(overrides: Partial<AppRuntime> = {}): AppRuntime {
     orchestrator: null,
     facts: {
       database: {},
+      listUncertain: jest.fn().mockResolvedValue([]),
       listLocked: jest.fn().mockResolvedValue([]),
       unlock: jest.fn().mockResolvedValue(undefined),
       remove: jest.fn().mockResolvedValue(undefined),
