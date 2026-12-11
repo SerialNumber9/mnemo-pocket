@@ -11,6 +11,14 @@ import type { DreamReport } from './dreamer';
  * cycle. The dreamer's ResourceMutex remains the single authority for
  * foreground/background exclusion and the battery gate; this class only owns
  * the timer and the "yield when the user comes back" signal.
+ *
+ * A skipped tick (low battery, no persona yet, foreground still holding the
+ * engine) is not final: the scheduler re-arms itself with exponential backoff
+ * so a device that is plugged in later still gets its extraction. A completed
+ * cycle that processed messages re-arms after `minIntervalMs` to drain the
+ * backlog, up to `maxCycles` rounds per background session. Every re-armed
+ * tick still goes through the same mutex grace/power gate, and only one timer
+ * and one run can exist at a time.
  */
 export type AutoDreamPhase = 'active' | 'background' | 'inactive';
 
@@ -29,7 +37,18 @@ export interface AutoDreamDeps {
   logError?: (message: string, error: unknown) => void;
   /** Overridable for tests; production always uses the spec's 60s. */
   graceMs?: number;
+  /** First backoff delay after a skipped tick. Doubles up to `maxRetryMs`. */
+  minRetryMs?: number;
+  /** Backoff ceiling for skipped ticks. */
+  maxRetryMs?: number;
+  /** Delay between successive cycles while a backlog remains. */
+  minIntervalMs?: number;
+  /** Maximum cycles per background session (reset on each new background entry). */
+  maxCycles?: number;
 }
+
+/** What one tick achieved, used to decide whether and when to re-arm. */
+type TickOutcome = 'skipped' | 'completed' | 'aborted';
 
 export class AutoDreamScheduler {
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -38,10 +57,23 @@ export class AutoDreamScheduler {
   private disposed = false;
   private requestedForeground = false;
   private readonly graceMs: number;
+  private readonly minRetryMs: number;
+  private readonly maxRetryMs: number;
+  private readonly minIntervalMs: number;
+  private readonly maxCycles: number;
   private readonly logError: (message: string, error: unknown) => void;
+  /** Current backoff delay for skipped ticks; grows on each skip. */
+  private retryDelayMs: number;
+  /** Completed cycles in the current background session. */
+  private cycleCount = 0;
 
   constructor(private deps: AutoDreamDeps) {
     this.graceMs = deps.graceMs ?? BACKGROUND_GRACE_MS;
+    this.minRetryMs = deps.minRetryMs ?? 60_000;
+    this.maxRetryMs = deps.maxRetryMs ?? 300_000;
+    this.minIntervalMs = deps.minIntervalMs ?? 60_000;
+    this.maxCycles = deps.maxCycles ?? 5;
+    this.retryDelayMs = this.minRetryMs;
     this.logError =
       deps.logError ?? ((message, error) => console.warn(message, error));
   }
@@ -57,7 +89,10 @@ export class AutoDreamScheduler {
     if (next === 'background') {
       // Repeated background events must not stack timers or runs.
       if (prev === 'background') return;
-      this.schedule();
+      // A fresh background session gets a fresh retry/cycle budget.
+      this.retryDelayMs = this.minRetryMs;
+      this.cycleCount = 0;
+      this.scheduleIn(this.graceMs);
       return;
     }
 
@@ -78,37 +113,73 @@ export class AutoDreamScheduler {
     this.clearForegroundRequest();
   }
 
-  private schedule(): void {
+  private scheduleIn(delayMs: number): void {
     if (this.disposed || this.phase !== 'background' || this.timer !== null || this.running) return;
     this.timer = setTimeout(() => {
       this.timer = null;
       // tick() catches its own errors; the extra catch is belt-and-braces so a
       // synchronous throw can never become an unhandled rejection.
       this.tick().catch(() => undefined);
-    }, this.graceMs);
+    }, delayMs);
   }
 
   private async tick(): Promise<void> {
     if (this.disposed || this.phase !== 'background' || this.running) return;
     this.running = true;
+    let outcome: TickOutcome = 'aborted';
+    let report: DreamReport | null = null;
     try {
       const power = await this.deps.getPowerState();
       // Re-check after the async read: the app may have returned to the
       // foreground while we were asking for the battery state.
       if (this.disposed || this.phase !== 'background') return;
       const personaId = this.deps.getPersonaId();
-      if (!personaId) return;
+      if (!personaId) {
+        outcome = 'skipped';
+        return;
+      }
       // Reuse the dreamer's mutex gate (grace + charging/battery). Calling run
       // without `force` keeps the automatic path on the spec's background rules.
-      if (!this.deps.mutex.canRunBackground(power)) return;
-      await this.deps.dreamer.run(personaId, power);
+      if (!this.deps.mutex.canRunBackground(power)) {
+        outcome = 'skipped';
+        return;
+      }
+      report = await this.deps.dreamer.run(personaId, power);
+      outcome = 'completed';
     } catch (error) {
-      // Never surface to React: background failures are best-effort.
+      // Never surface to React: background failures are best-effort. Treat the
+      // failure like a skip so the next backoff tick can try again.
       this.logError('[autoDream] automatic background extraction failed', error);
+      outcome = 'skipped';
     } finally {
       this.running = false;
       this.clearForegroundRequest();
+      this.afterTick(outcome, report);
     }
+  }
+
+  /**
+   * Decide whether another tick is worth scheduling. Called only after
+   * `running` is cleared so `scheduleIn` is allowed to arm the timer.
+   */
+  private afterTick(outcome: TickOutcome, report: DreamReport | null): void {
+    if (this.disposed || this.phase !== 'background') return;
+
+    if (outcome === 'skipped') {
+      const delay = this.retryDelayMs;
+      this.retryDelayMs = Math.min(this.retryDelayMs * 2, this.maxRetryMs);
+      this.scheduleIn(delay);
+      return;
+    }
+    if (outcome !== 'completed') return;
+
+    this.cycleCount += 1;
+    // A report with processed messages and no skip reason means the dreamer
+    // found work and finished it; more may remain behind the 30-message cap.
+    const hasMoreWork = report !== null && report.processedMessages > 0 && !report.skippedReason;
+    if (!hasMoreWork) return;
+    if (this.cycleCount >= this.maxCycles) return;
+    this.scheduleIn(this.minIntervalMs);
   }
 
   /** Ask the dreamer to stop between steps because the user is back (or memory is tight). */
