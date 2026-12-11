@@ -11,6 +11,7 @@ import ReactTestRenderer from 'react-test-renderer';
 import { TouchableOpacity } from 'react-native';
 import { ModelHubScreen } from '../src/ui/screens/ModelHubScreen';
 import { useApp, type AppRuntime } from '../src/ui/context/AppContext';
+import { ResourceMutex } from '../src/core/runtime/resourceMutex';
 
 // RN renderer startup in a fresh worktree can exceed Jest's 5s default.
 jest.setTimeout(15000);
@@ -82,6 +83,7 @@ function runtime(overrides: Partial<AppRuntime> = {}): AppRuntime {
     runDreamNow: async () => null,
     downloads: null,
     downloadStates: {},
+    mutex: new ResourceMutex(),
     ...overrides,
   };
 }

@@ -10,6 +10,7 @@ import ReactTestRenderer from 'react-test-renderer';
 import { Alert, TouchableOpacity } from 'react-native';
 import { MemoryInspectorScreen, formatOccurredAt } from '../src/ui/screens/MemoryInspectorScreen';
 import { useApp, type AppRuntime } from '../src/ui/context/AppContext';
+import { ResourceMutex } from '../src/core/runtime/resourceMutex';
 import type { EpisodicMemory } from '../src/core/memory/episodicStore';
 import type { FactNode } from '../src/core/memory/factStore';
 import { TIERS } from '../src/core/device/tiers';
@@ -105,6 +106,7 @@ function runtime(overrides: Partial<AppRuntime> = {}): AppRuntime {
     runDreamNow: async () => null,
     downloads: null,
     downloadStates: {},
+    mutex: new ResourceMutex(),
     ...overrides,
   };
 }

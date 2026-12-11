@@ -46,6 +46,8 @@ export interface AppRuntime {
   setTierOverride: (t: DeviceTier) => void;
   refreshState: () => Promise<void>;
   runDreamNow: () => Promise<DreamReport | null>;
+  /** Process-wide front/back model mutex; UI actions that run the engine must hold it. */
+  mutex: ResourceMutex;
 }
 
 const Ctx = createContext<AppRuntime | null>(null);
@@ -552,6 +554,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setTierOverride,
     refreshState,
     runDreamNow,
+    mutex,
   };
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

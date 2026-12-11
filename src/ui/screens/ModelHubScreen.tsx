@@ -24,8 +24,9 @@ function statusLabel(model: DownloadableModel, state: DownloadState | undefined,
 }
 
 export function ModelHubScreen() {
-  const { device, tier, recommendedTier, setTierOverride, engine, usingMockEngine, downloads, downloadStates } = useApp();
+  const { device, tier, recommendedTier, setTierOverride, engine, usingMockEngine, downloads, downloadStates, mutex } = useApp();
   const [bench, setBench] = useState<BenchmarkResult | null>(null);
+  const [benchNotice, setBenchNotice] = useState<string | null>(null);
   const [benching, setBenching] = useState(false);
   const [, forceRender] = useState(0);
 
@@ -48,9 +49,20 @@ export function ModelHubScreen() {
 
   const onBenchmark = async () => {
     setBenching(true);
+    setBenchNotice(null);
+    // Benchmarks share the engine with chat and background extraction. If a
+    // dream holds it, do not preempt: fail fast and ask the user to retry.
+    if (!mutex.acquireForeground()) {
+      setBenchNotice('正在使用模型，稍后再试');
+      setBenching(false);
+      return;
+    }
     try {
       setBench(await runBenchmark(engine));
+    } catch (err) {
+      setBenchNotice(`测速失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
+      mutex.releaseForeground();
       setBenching(false);
     }
   };
@@ -146,6 +158,7 @@ export function ModelHubScreen() {
         <TouchableOpacity onPress={onBenchmark} disabled={benching} style={styles.btn}>
           <Text style={styles.btnText}>{benching ? '测速中…' : '一键测速'}</Text>
         </TouchableOpacity>
+        {benchNotice && <Text style={styles.warn}>{benchNotice}</Text>}
         {bench && (
           <Text style={styles.meta}>
             Prefill: {bench.prefillTps} tok/s · Decode: {bench.decodeTps} tok/s · 耗时 {bench.elapsedMs} ms
@@ -161,6 +174,7 @@ const styles = StyleSheet.create({
   card: { backgroundColor: '#1c1f26', borderRadius: 12, padding: 14, gap: 6 },
   title: { color: '#eee', fontSize: 15, fontWeight: '600', marginBottom: 4 },
   meta: { color: '#9aa0ac', fontSize: 13 },
+  warn: { color: '#f87171', fontSize: 13 },
   item: { color: '#ddd', fontSize: 13, marginTop: 4 },
   url: { color: '#6b7280', fontSize: 11 },
   tierRow: { padding: 10, borderRadius: 8, backgroundColor: '#14171d', gap: 2 },
