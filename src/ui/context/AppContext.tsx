@@ -11,12 +11,11 @@ import { DEFAULT_PERSONA_ID, PersonaStore, type Persona } from '../../core/memor
 import { TriggerStore } from '../../core/memory/triggerStore';
 import { ChatOrchestrator } from '../../core/orchestrator/chatOrchestrator';
 import { ResourceMutex } from '../../core/runtime/resourceMutex';
-import {
-  getAndroidDeviceInfo,
-  getAndroidPowerState,
-  subscribeTrimMemory,
-  type AndroidDeviceSnapshot,
-} from '../../platform/androidDevice';
+import { getAndroidDeviceInfo, getAndroidPowerState, subscribeTrimMemory, type AndroidDeviceSnapshot } from '../../platform/androidDevice';
+import { bindEngineModels, resolveEnginePaths } from '../../platform/engineBinding';
+import { LlamaEngine } from '../../platform/llamaEngine';
+import { nativeDownloadBridge } from '../../platform/modelDownloadBridge';
+import { ModelDownloadCoordinator, type DownloadState } from '../../platform/modelDownload';
 import { openMemoryCore } from '../../platform/opSqliteDriver';
 
 export interface AppRuntime {
@@ -32,6 +31,8 @@ export interface AppRuntime {
   orchestrator: ChatOrchestrator | null;
   facts: FactStore | null;
   engine: InferenceEngine;
+  downloads: ModelDownloadCoordinator | null;
+  downloadStates: Record<string, DownloadState>;
   setTierOverride: (t: DeviceTier) => void;
   refreshState: () => Promise<void>;
   runDreamNow: () => Promise<DreamReport | null>;
@@ -47,8 +48,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [device, setDevice] = useState<AndroidDeviceSnapshot | null>(null);
   const [tierOverride, setTierOverride] = useState<DeviceTier | null>(null);
   const [memoryWarning, setMemoryWarning] = useState(false);
+  const [downloads, setDownloads] = useState<ModelDownloadCoordinator | null>(null);
+  const [downloadStates, setDownloadStates] = useState<Record<string, DownloadState>>({});
+  const [useRealEngine, setUseRealEngine] = useState(false);
 
-  const engine = useMemo<InferenceEngine>(() => new MockInferenceEngine(), []);
+  const mockEngine = useMemo<InferenceEngine>(() => new MockInferenceEngine(), []);
+  const realEngine = useMemo<InferenceEngine>(() => new LlamaEngine(), []);
+  const engine: InferenceEngine = useRealEngine ? realEngine : mockEngine;
   const mutex = useMemo(() => new ResourceMutex(), []);
   const [stores, setStores] = useState<{
     personas: PersonaStore;
@@ -80,10 +86,43 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     let alive = true;
+    let coordinator: ModelDownloadCoordinator | null = null;
     (async () => {
       const dev = await getAndroidDeviceInfo();
       if (!alive) return;
       setDevice(dev);
+
+      coordinator = new ModelDownloadCoordinator({
+        bridge: nativeDownloadBridge,
+        modelsDir: dev.modelsDir,
+        tier: profileDevice(dev).tier,
+      });
+      if (!alive) { coordinator.dispose(); return; }
+      setDownloads(coordinator);
+      const unsubscribe = coordinator.subscribe(() => {
+        setDownloadStates({ ...coordinator!.statesById });
+      });
+      await coordinator.refresh().catch(() => undefined);
+
+      const paths = resolveEnginePaths(
+        coordinator.installed.map(m => m.fileName),
+        TIERS[tierOverride ?? profileDevice(dev).tier],
+      );
+      if (paths.foreground && mutex.acquireForeground()) {
+        try {
+          await bindEngineModels(realEngine, paths, dev.modelsDir, {
+            ...paths,
+            gpu: dev.gpuAccel,
+            tier: TIERS[tierOverride ?? profileDevice(dev).tier],
+            deviceTier: tierOverride ?? profileDevice(dev).tier,
+          });
+          if (alive) setUseRealEngine(true);
+        } catch {
+          // Keep the mock engine when a downloaded file is missing or unusable.
+        } finally {
+          mutex.releaseForeground();
+        }
+      }
 
       try {
         const db = await openMemoryCore();
@@ -120,6 +159,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       } catch {
         // Fallback for non-native environments (e.g. Jest render test)
       } finally {
+        unsubscribe();
         if (alive) setReady(true);
       }
     })();
@@ -137,8 +177,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       alive = false;
       appSub.remove();
       trimUnsub();
+      coordinator?.dispose();
+      realEngine.unload().catch(() => undefined);
     };
-  }, [engine, mutex]);
+  }, [engine, mockEngine, realEngine, mutex, tierOverride]);
 
   useEffect(() => {
     if (stores) refreshState();
@@ -156,7 +198,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const value: AppRuntime = {
     ready,
-    usingMockEngine: true,
+    usingMockEngine: !useRealEngine,
     persona,
     messages,
     validFacts,
@@ -167,6 +209,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     orchestrator: stores?.orchestrator ?? null,
     facts: stores?.facts ?? null,
     engine,
+    downloads,
+    downloadStates,
     setTierOverride,
     refreshState,
     runDreamNow,

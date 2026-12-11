@@ -1,0 +1,285 @@
+import {
+  modelRepo,
+  type DeviceTier,
+  type DownloadableModel,
+  modelsForTier,
+} from '../core/device/tiers';
+import { EMBEDDING_MODEL, hfDownloadUrl, localModelPath } from './modelManager';
+
+export type { DownloadableModel } from '../core/device/tiers';
+
+export type DownloadStatus = 'idle' | 'downloading' | 'done' | 'error' | 'cancelled';
+
+export interface DownloadState {
+  modelId: string;
+  fileName: string;
+  status: DownloadStatus;
+  receivedBytes: number;
+  totalBytes: number;
+  error?: string;
+}
+
+export interface InstalledModel {
+  fileName: string;
+  modelId: string;
+  size: number;
+  modifiedAt: number;
+}
+
+export interface DownloadRequest {
+  modelId: string;
+  fileName: string;
+  url: string;
+  expectedBytes: number;
+  sha256?: string;
+  etag?: string;
+  chunkBytes?: number;
+}
+
+export interface DownloadEvent {
+  downloadId: string;
+  modelId: string;
+  status: 'downloading' | 'done';
+  receivedBytes: number;
+  totalBytes: number;
+}
+
+export interface NativeDownloadBridge {
+  prepareModelsDir(): Promise<string>;
+  listModels(): Promise<InstalledModel[]>;
+  download(options: DownloadRequest): Promise<DownloadEvent>;
+  cancel(downloadId: string): Promise<boolean>;
+  deleteModel(fileName: string): Promise<boolean>;
+  addListener(event: string, cb: (event: DownloadEvent) => void): { remove(): void };
+}
+
+export interface DownloadCoordinatorDeps {
+  bridge: NativeDownloadBridge;
+  modelsDir: string;
+  downloadableModels?: DownloadableModel[];
+  tier?: DeviceTier;
+}
+
+/** Only app-private /data/<pkg>/files/models is accepted (never /data/local/tmp). */
+export function isPrivateModelsDir(path: string): boolean {
+  const normalized = path.replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!normalized.startsWith('/data/')) return false;
+  if (normalized.startsWith('/data/local/tmp')) return false;
+  return /(?:^|\/)files\/models$/.test(normalized);
+}
+
+export function assertPrivateModelsDir(path: string): string {
+  if (!isPrivateModelsDir(path)) {
+    throw new Error('模型目录必须是应用私有 files/models 目录');
+  }
+  return path;
+}
+
+export function progressRatio(received: number, total: number): number {
+  if (total <= 0) return 0;
+  return Math.max(0, Math.min(1, received / total));
+}
+
+function normalizedEtag(value: string | undefined): string {
+  return value?.trim().replace(/^W\//, '').replace(/^"/, '').replace(/"$/, '').toLowerCase() ?? '';
+}
+
+/** Pure integrity check mirroring the native bridge, also used in unit tests. */
+export function validateDownload(
+  file: { size: number; sha256?: string },
+  expected: { size: number; sha256?: string; etag?: string },
+  responseEtag?: string,
+): boolean {
+  if (file.size <= 0) return false;
+  if (expected.size > 0 && file.size !== expected.size) return false;
+  if (expected.sha256) return file.sha256?.toLowerCase() === expected.sha256.toLowerCase();
+  if (expected.etag && responseEtag) {
+    return normalizedEtag(expected.etag) === normalizedEtag(responseEtag);
+  }
+  return true;
+}
+
+export function downloadRequestFor(model: DownloadableModel, etag?: string): DownloadRequest {
+  return {
+    modelId: model.id,
+    fileName: model.file,
+    url: hfDownloadUrl(model, modelRepo(model)),
+    expectedBytes: model.approxBytes,
+    sha256: model.sha256,
+    etag,
+    chunkBytes: 1024 * 1024,
+  };
+}
+
+export class CancelRequestedError extends Error {
+  constructor() {
+    super('Download cancelled');
+    this.name = 'CancelRequestedError';
+  }
+}
+
+/**
+ * UI-agnostic, injectable coordinator. No network request starts unless a caller
+ * invokes `start` in response to a user action.
+ */
+export class ModelDownloadCoordinator {
+  private states = new Map<string, DownloadState>();
+  private active = new Set<string>();
+  private nativeIds = new Map<string, string>();
+  private subscription: { remove(): void } | null = null;
+  private listeners = new Set<() => void>();
+
+  constructor(private deps: DownloadCoordinatorDeps) {
+    assertPrivateModelsDir(deps.modelsDir);
+    this.subscription = deps.bridge.addListener('MnemoDownloadProgress', event => {
+      if (event.downloadId) this.nativeIds.set(event.modelId, event.downloadId);
+      const current = this.states.get(event.modelId);
+      if (!current || current.status !== 'downloading') return;
+      this.set({
+        ...current,
+        status: event.status,
+        receivedBytes: event.receivedBytes,
+        totalBytes: event.totalBytes,
+      });
+      if (event.status === 'done') {
+        this.afterDownload(event.modelId, {
+          ...current,
+          status: 'done',
+          receivedBytes: event.receivedBytes,
+          totalBytes: event.totalBytes,
+        });
+      }
+    });
+  }
+
+  get models(): DownloadableModel[] {
+    return this.deps.downloadableModels ?? modelsForTier(this.deps.tier ?? 1);
+  }
+
+  get statesById(): Record<string, DownloadState> {
+    return Object.fromEntries(this.states);
+  }
+
+  installed: InstalledModel[] = [];
+
+  subscribe(cb: () => void): () => void {
+    this.listeners.add(cb);
+    return () => {
+      this.listeners.delete(cb);
+    };
+  }
+
+  async refresh(): Promise<void> {
+    this.installed = await this.deps.bridge.listModels();
+    this.emit();
+  }
+
+  isInstalled(fileName: string): boolean {
+    return this.installed.some(m => m.fileName === fileName && m.size > 0);
+  }
+
+  pathFor(fileName: string): string {
+    return localModelPath(this.deps.modelsDir, { id: fileName, file: fileName, approxBytes: 0 });
+  }
+
+  async start(model: DownloadableModel): Promise<void> {
+    if (!this.models.some(m => m.id === model.id)) {
+      throw new Error('该模型不适合当前档位，无法下载');
+    }
+    const existing = this.states.get(model.id);
+    if (existing?.status === 'downloading' || this.active.has(model.id)) return; // duplicate request: no-op
+    if (existing?.status === 'done' && this.isInstalled(model.file)) return;
+
+    this.active.add(model.id);
+    this.set({
+      modelId: model.id,
+      fileName: model.file,
+      status: 'downloading',
+      receivedBytes: 0,
+      totalBytes: model.approxBytes,
+    });
+    try {
+      const event = await this.deps.bridge.download(downloadRequestFor(model));
+      if (event.downloadId) this.nativeIds.set(model.id, event.downloadId);
+      this.afterDownload(model.id, {
+        modelId: model.id,
+        fileName: model.file,
+        status: 'done',
+        receivedBytes: event.receivedBytes || model.approxBytes,
+        totalBytes: event.totalBytes || model.approxBytes,
+      });
+    } catch (e) {
+      const isCancelled =
+        e instanceof CancelRequestedError || (e instanceof Error && /cancel/i.test(e.message));
+      this.set({
+        modelId: model.id,
+        fileName: model.file,
+        status: isCancelled ? 'cancelled' : 'error',
+        receivedBytes: 0,
+        totalBytes: model.approxBytes,
+        error: isCancelled ? undefined : e instanceof Error ? e.message : String(e),
+      });
+      this.active.delete(model.id);
+      this.nativeIds.delete(model.id);
+    }
+  }
+
+  /** Native progress events carry the download id, so cancellation works even before the promise settles. */
+  registerNativeId(modelId: string, downloadId: string): void {
+    if (this.active.has(modelId)) this.nativeIds.set(modelId, downloadId);
+  }
+
+  async cancel(modelId: string): Promise<void> {
+    const id = this.nativeIds.get(modelId);
+    if (!id) return;
+    const current = this.states.get(modelId);
+    if (current) this.set({ ...current, status: 'cancelled', error: undefined });
+    await this.deps.bridge.cancel(id);
+    this.nativeIds.delete(modelId);
+  }
+
+  async delete(model: DownloadableModel): Promise<void> {
+    if (this.active.has(model.id)) await this.cancel(model.id);
+    await this.deps.bridge.deleteModel(model.file);
+    this.states.delete(model.id);
+    this.emit();
+    await this.refresh();
+  }
+
+  dispose(): void {
+    this.subscription?.remove();
+    this.subscription = null;
+    this.listeners.clear();
+  }
+
+  private afterDownload(modelId: string, finalState: DownloadState): void {
+    // A cancelled download can still settle its native promise; keep the cancelled state.
+    if (this.states.get(modelId)?.status === 'cancelled') return;
+    this.set(finalState);
+    this.active.delete(modelId);
+    this.nativeIds.delete(modelId);
+    this.refresh().catch(() => undefined);
+  }
+
+  private set(state: DownloadState): void {
+    this.states.set(state.modelId, state);
+    this.emit();
+  }
+
+  private emit(): void {
+    this.listeners.forEach(cb => cb());
+  }
+}
+
+export const EMBEDDING_DOWNLOAD: DownloadableModel = {
+  ...EMBEDDING_MODEL,
+  role: 'embedding',
+  tiers: [1, 2, 3],
+  label: 'bge-small-zh-v1.5 Q8_0（向量）',
+};
+
+export function allDownloadableModels(): DownloadableModel[] {
+  return [...modelsForTier(1), ...modelsForTier(2), ...modelsForTier(3), EMBEDDING_DOWNLOAD].filter(
+    (m, i, arr) => arr.findIndex(other => other.id === m.id) === i,
+  );
+}

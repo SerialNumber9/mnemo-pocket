@@ -15,8 +15,8 @@ const FALLBACK: AndroidDeviceSnapshot = {
   availRamBytes: 6 * GB,
   rssBytes: 0.25 * GB,
   gpuAccel: true,
-  modelsDir: '/data/local/tmp/mnemo/models',
-  snapshotsDir: '/data/local/tmp/mnemo/kv_snapshots',
+  modelsDir: '/data/user/0/com.mnemopocket/files/models',
+  snapshotsDir: '/data/user/0/com.mnemopocket/files/kv_snapshots',
 };
 
 const nativeMod = NativeModules.MnemoDevice as
