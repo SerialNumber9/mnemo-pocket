@@ -13,7 +13,6 @@ import { useApp, type AppRuntime } from '../src/ui/context/AppContext';
 import type { FactNode } from '../src/core/memory/factStore';
 import { ResourceMutex } from '../src/core/runtime/resourceMutex';
 import { TIERS } from '../src/core/device/tiers';
-import { ResourceMutex } from '../src/core/runtime/resourceMutex';
 
 jest.setTimeout(15000);
 
@@ -83,13 +82,6 @@ function runtime(overrides: Partial<AppRuntime> = {}): AppRuntime {
     refreshState: async () => undefined,
     runDreamNow: async () => null,
     downloads: null,
-    // benchmark-mutex added the runtime-wide mutex; this screen test does not
-    // exercise it but the runtime type requires a value.
-    mutex: {
-      acquireForeground: () => true,
-      releaseForeground: () => undefined,
-      requestForeground: () => undefined,
-    } as unknown as ResourceMutex,
     downloadStates: {},
     mutex: new ResourceMutex(),
     ...overrides,
