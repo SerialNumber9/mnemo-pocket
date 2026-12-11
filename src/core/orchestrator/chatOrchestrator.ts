@@ -23,6 +23,16 @@ export interface SendResult {
 }
 
 const DEFAULT_FOREGROUND_WAIT_MS = 2000;
+/**
+ * Upper bound on waiting for a background model reload to stop touching the
+ * engine. Loading a 2B/4B GGUF can take a few seconds; a hung native load would
+ * otherwise hang chat forever. Past this the engine is treated as occupied and
+ * chat fails fast with the retry error instead of hanging the UI.
+ */
+export const DEFAULT_SWAP_WAIT_CAP_MS = 15000;
+
+/** Thrown when chat cannot take the engine in time; the UI retries shortly. */
+const BACKGROUND_BUSY_ERROR = 'Background extraction is active; retry shortly';
 
 function defaultTimeOfDay(now = new Date()): string {
   const h = now.getHours();
@@ -62,6 +72,8 @@ export class ChatOrchestrator {
        * before restoring the foreground. Returns true when it reloaded.
        */
       ensureForegroundModel?: () => Promise<boolean>;
+      /** Upper bound for waiting on a background engine reload. Defaults to 15s. */
+      swapWaitCapMs?: number;
     },
   ) {
     this.prefetcher = new Prefetcher(q => this.deps.episodic.recall(this.deps.personaId, q, 3), 300);
@@ -89,7 +101,8 @@ export class ChatOrchestrator {
    * A Tier 2/3 dream swaps the engine to a background GGUF under the mutex. We
    * must not call engine.stop() while that reload is in progress (the context
    * is being released), and the reload legitimately outlasts the default 2s
-   * wait, so the deadline only starts once the swap has settled.
+   * wait, so the deadline only starts once the swap has settled. The swap wait
+   * itself is bounded: a hung native load fails chat fast instead of hanging it.
    */
   private async acquireForeground(waitMs: number): Promise<void> {
     const { mutex, engine } = this.deps;
@@ -98,13 +111,17 @@ export class ChatOrchestrator {
       return;
     }
 
+    const swapWaitCapMs = this.deps.swapWaitCapMs ?? DEFAULT_SWAP_WAIT_CAP_MS;
     mutex.requestForeground();
     // Do not stop() a context that is being released, and do not spend the
     // wait budget on a background model reload: wait for the reload to settle,
     // then (only if the dream has not yielded yet) abort the in-flight dream.
     // The dreamer checks the pending request synchronously before each reload,
     // so a reload cannot start between that check and its declaration.
-    await mutex.waitForBackgroundModelSwap();
+    if (!(await mutex.waitForBackgroundModelSwapWithin(swapWaitCapMs))) {
+      mutex.clearForegroundRequest();
+      throw new Error(BACKGROUND_BUSY_ERROR);
+    }
     engine.stop().catch(() => undefined); // abort the dream's in-flight completion
     const deadline = Date.now() + waitMs;
     while (Date.now() < deadline) {
@@ -115,10 +132,18 @@ export class ChatOrchestrator {
         await this.ensureForegroundModel();
         return;
       }
-      if (mutex.backgroundModelSwapPending) await mutex.waitForBackgroundModelSwap();
+      if (mutex.backgroundModelSwapPending) {
+        // Bound how long a single reload may delay the loop too; a hung load
+        // past the cap means background is effectively stuck on the engine.
+        const remaining = Math.max(1, deadline - Date.now());
+        if (!(await mutex.waitForBackgroundModelSwapWithin(Math.min(swapWaitCapMs, remaining)))) {
+          mutex.clearForegroundRequest();
+          throw new Error(BACKGROUND_BUSY_ERROR);
+        }
+      }
     }
     mutex.clearForegroundRequest();
-    throw new Error('Background extraction is active; retry shortly');
+    throw new Error(BACKGROUND_BUSY_ERROR);
   }
 
   /** Restores the foreground model if a dream yielded before its restore. */
