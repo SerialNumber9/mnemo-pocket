@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Same branch/PR: cancel the older run when a new one starts.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Typecheck, lint, test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # engines.node is ">= 22.11.0" (React Native 0.89 / op-sqlite / llama.rn),
+      # so pin the CI matrix to the 22.x line.
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.x'
+          cache: npm
+
+      # better-sqlite3 is used by the core tests. ubuntu-latest already ships
+      # build-essential and python3, and better-sqlite3 publishes prebuilt
+      # binaries for Node 22 on linux-x64, so no extra apt step is needed; if a
+      # prebuild is ever missing, node-gyp falls back to a source build using
+      # the image's toolchain.
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      # --runInBand keeps the RN jest projects deterministic on shared runners.
+      - name: Test
+        run: npm test -- --runInBand
