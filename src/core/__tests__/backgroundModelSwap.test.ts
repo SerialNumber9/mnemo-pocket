@@ -12,7 +12,7 @@ import { FactStore } from '../../core/memory/factStore';
 import { MessageStore } from '../../core/memory/messageStore';
 import { DEFAULT_PERSONA_ID, PersonaStore } from '../../core/memory/personaStore';
 import { TriggerStore } from '../../core/memory/triggerStore';
-import { ChatOrchestrator } from '../../core/orchestrator/chatOrchestrator';
+import { ChatOrchestrator, DEFAULT_SWAP_WAIT_CAP_MS } from '../../core/orchestrator/chatOrchestrator';
 import { ResourceMutex } from '../../core/runtime/resourceMutex';
 import {
   buildLoadOptions,
@@ -90,6 +90,7 @@ function optsFor(tier: 1 | 2 | 3, paths: ReturnType<typeof resolveEnginePaths>):
 async function setup(
   tier: 1 | 2 | 3 = 2,
   installed: string[] = [TIERS[2].foreground.file, TIERS[2].background.file],
+  config: { swapWaitCapMs?: number } = {},
 ) {
   const db = createNodeDriver();
   await migrate(db, { vec: false });
@@ -120,6 +121,7 @@ async function setup(
     nCtx: TIERS[tier].nCtx,
     snapshotDir: '/tmp/mnemo-kv-swap-tests',
     ensureForegroundModel: async () => (await hooks?.ensureForeground()) ?? false,
+    swapWaitCapMs: config.swapWaitCapMs,
   });
   hooks = createBackgroundModelHooks(
     engine,
@@ -281,6 +283,89 @@ describe('Tier 2/3 background model swap', () => {
     expect(loadSession).toHaveBeenCalledTimes(1);
     expect(loadSession).toHaveBeenCalledWith(persona!.kvSnapshotPath);
     expect(engine.loads.length).toBe(loadsBefore); // no extra model reload for chat itself
+  });
+
+  it('rejects instead of hanging when the background load never settles', async () => {
+    const { engine, orchestrator, dreamer, messages, mutex } = await setup(2, undefined, { swapWaitCapMs: 50 });
+    await messages.append(DEFAULT_PERSONA_ID, 'user', '我改喝无糖乌龙茶了');
+    engine.blockNextLoad = true; // the load gate is never released: a hung native load
+
+    dreamer.run(DEFAULT_PERSONA_ID, { charging: true, batteryLevel: 1 }, { force: true }).catch(() => undefined);
+    await waitFor(() => engine.loads.length === 1, 'background reload started');
+
+    await expect(orchestrator.send('你好')).rejects.toThrow(
+      'Background extraction is active; retry shortly',
+    );
+    // The foreground request is cleared so a later send is not wedged by it.
+    expect(mutex.foregroundPending).toBe(false);
+  });
+
+  it('uses the default 15s cap when no cap is injected', async () => {
+    expect(DEFAULT_SWAP_WAIT_CAP_MS).toBe(15000);
+    const { engine, orchestrator, dreamer, messages } = await setup(2);
+    await messages.append(DEFAULT_PERSONA_ID, 'user', '我改喝无糖乌龙茶了');
+    engine.blockNextLoad = true;
+
+    dreamer.run(DEFAULT_PERSONA_ID, { charging: true, batteryLevel: 1 }, { force: true }).catch(() => undefined);
+    await waitFor(() => engine.loads.length === 1, 'background reload started');
+
+    // Fake timers so the 15s default is observed without a real wait.
+    jest.useFakeTimers();
+    try {
+      const sendPromise = orchestrator.send('你好');
+      const outcome = sendPromise.then(
+        () => 'resolved',
+        e => (e as Error).message,
+      );
+      await Promise.resolve(); // let acquireForeground register its bounded wait
+
+      // Not yet past the cap: still waiting.
+      await jest.advanceTimersByTimeAsync(14999);
+      await expect(
+        Promise.race([outcome, Promise.resolve('pending')]),
+      ).resolves.toBe('pending');
+
+      // At the cap: fails fast with the retry error.
+      await jest.advanceTimersByTimeAsync(1);
+      await expect(outcome).resolves.toBe('Background extraction is active; retry shortly');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('normalises a modelsDir with a trailing slash in the swap paths', async () => {
+    const db = createNodeDriver();
+    await migrate(db, { vec: false });
+    const personas = new PersonaStore(db);
+    await personas.ensureDefault();
+    const messages = new MessageStore(db);
+    const facts = new FactStore(db);
+    const episodic = new EpisodicStore(db, { vec: false });
+    const triggers = new TriggerStore(db);
+    const engine = new SwappingEngine();
+    const mutex = new ResourceMutex();
+    const paths = resolveEnginePaths(
+      [TIERS[2].foreground.file, TIERS[2].background.file],
+      TIERS[2],
+    );
+    const hooks = createBackgroundModelHooks(engine, paths, `${MODELS_DIR}/`, optsFor(2, paths));
+    const dreamer = new BackgroundDreamer({
+      db,
+      messages,
+      facts,
+      episodic,
+      triggers,
+      engine,
+      mutex,
+      onPrepareBackgroundModel: hooks?.prepare,
+      onReleaseBackgroundModel: hooks?.release,
+    });
+    await messages.append(DEFAULT_PERSONA_ID, 'user', '明天要去面试');
+
+    await dreamer.run(DEFAULT_PERSONA_ID, { charging: true, batteryLevel: 1 }, { force: true });
+
+    // No doubled slash even though modelsDir ended with one.
+    expect(engine.loads).toEqual([BG, FG]);
   });
 
   it('ignores a KV snapshot that fails to load after a swap and still replies', async () => {

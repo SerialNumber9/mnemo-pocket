@@ -1,6 +1,11 @@
 import { MODELS, TIERS, type DeviceTier, type TierProfile } from '../core/device/tiers';
 import type { InferenceEngine, LoadOptions } from '../core/inference/InferenceEngine';
-import { EMBEDDING_MODEL } from './modelManager';
+import { EMBEDDING_MODEL, localModelPath } from './modelManager';
+
+/** Resolves a GGUF file name under the models dir, normalising trailing separators. */
+function resolveModelPath(modelsDir: string, file: string): string {
+  return localModelPath(modelsDir, { id: file, remotePath: file, file, approxBytes: 0 });
+}
 
 export interface EngineModelPaths {
   foreground: string | null;
@@ -71,7 +76,7 @@ export async function bindEngineModels(
 ): Promise<boolean> {
   const file = paths.foreground ?? paths.background;
   if (!file) return false;
-  await engine.load(buildLoadOptions(`${modelsDir}/${file}`, opts));
+  await engine.load(buildLoadOptions(resolveModelPath(modelsDir, file), opts));
   return true;
 }
 
@@ -121,7 +126,7 @@ export function createBackgroundModelHooks(
   // True while the background GGUF is the one loaded on the engine.
   let swappedIn = false;
   const loadForeground = async () => {
-    await engine.load(buildLoadOptions(`${modelsDir}/${foreground}`, opts));
+    await engine.load(buildLoadOptions(resolveModelPath(modelsDir, foreground), opts));
     swappedIn = false;
     onReload?.();
   };
@@ -133,7 +138,7 @@ export function createBackgroundModelHooks(
       // the original error for the caller.
       swappedIn = true;
       try {
-        await engine.load(buildLoadOptions(`${modelsDir}/${background}`, opts));
+        await engine.load(buildLoadOptions(resolveModelPath(modelsDir, background), opts));
       } catch (e) {
         await loadForeground().catch(() => undefined);
         throw e;

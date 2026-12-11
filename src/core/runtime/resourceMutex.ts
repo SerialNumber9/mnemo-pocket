@@ -73,6 +73,35 @@ export class ResourceMutex {
     });
   }
 
+  /**
+   * Bounded variant: resolves true once no reload is in flight, or false after
+   * `withinMs` if a reload is still stuck (e.g. a hung native load). The caller
+   * must treat false as "background work is still occupying the engine" and
+   * fail fast rather than wait forever. The waiter is removed on timeout so a
+   * later settle does not resolve an already-abandoned promise.
+   */
+  waitForBackgroundModelSwapWithin(withinMs: number): Promise<boolean> {
+    if (this.engineReloads === 0) return Promise.resolve(true);
+    return new Promise<boolean>(resolve => {
+      let done = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const waiter = () => {
+        if (done) return;
+        done = true;
+        if (timer) clearTimeout(timer);
+        resolve(true);
+      };
+      timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        const i = this.reloadWaiters.indexOf(waiter);
+        if (i >= 0) this.reloadWaiters.splice(i, 1);
+        resolve(false);
+      }, withinMs);
+      this.reloadWaiters.push(waiter);
+    });
+  }
+
   setPhase(phase: AppPhase): void {
     this.phase = phase;
     if (phase === 'background') this.backgroundSince ??= this.now();
