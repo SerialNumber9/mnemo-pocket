@@ -193,6 +193,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setPersonasList(all);
   }, [stores]);
 
+  // `refreshState` closes over `stores`, so a listener installed by the init
+  // effect would capture the first render's callback (stores still null, body
+  // returns immediately) and never actually refresh. The init effect's
+  // dependency list must not gain `refreshState` either — that would re-run
+  // init and reopen the DB. Forward through a ref, same pattern as
+  // `personaIdRef`: every render writes the latest callback here.
+  const refreshStateRef = useRef<() => Promise<void>>(async () => undefined);
+  refreshStateRef.current = refreshState;
+
   /**
    * Builds the foreground orchestrator for a persona. Kept as a callback so a
    * persona switch can construct a fresh instance (and drop the old one's
@@ -723,6 +732,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       autoDreamRef.current?.handleAppState(s);
       foregroundDrainRef.current?.handleAppState(s);
       rssSamplerRef.current?.handleAppState(s);
+      // Returning to the foreground re-reads persona / messages / facts /
+      // personas. A background dream may have landed while the UI was paused;
+      // changing `messages` also makes ChatScreen re-check due triggers. Only
+      // read-only queries, so this needs no mutex or isGenerating gate.
+      if (s === 'active') {
+        refreshStateRef.current().catch(() => undefined);
+      }
     });
     const trimUnsub = subscribeTrimMemory(() => {
       setMemoryWarning(true);
