@@ -1,13 +1,13 @@
 /**
- * Contract for the JS wrapper around the native free-space probe.
+ * Contracts for the JS wrappers around the native free-space and RSS probes.
  *
  * `NativeModules` is fixed by the RN Jest preset, so each test installs a fake
  * `MnemoDevice` in an isolated module registry and re-imports `androidDevice`.
- * The wrapper must degrade to `null` (skip precheck) on every unknown, never
- * reject and never fabricate a number.
+ * Unavailable samples must be distinguishable from real measurements.
  */
 import * as fs from 'fs';
 import * as path from 'path';
+import { DEFAULT_RSS_SAMPLE_INTERVAL_MS, RssSampler } from '../rssSampler';
 
 const DEVICE_MODULE = path.join(
   __dirname,
@@ -18,6 +18,7 @@ interface FakeDeviceModule {
   getDeviceInfo?: jest.Mock;
   getPowerState?: jest.Mock;
   getFreeSpace?: jest.Mock;
+  getProcessRss?: jest.Mock;
   getRssBytes?: jest.Mock;
 }
 
@@ -83,7 +84,70 @@ describe('getFreeDiskBytes', () => {
 describe('getAndroidRssBytes', () => {
   const MB = 1024 ** 2;
 
-  it('prefers the lightweight getRssBytes method', async () => {
+  it('prefers ActivityManager bytes, including samples larger than 2 GiB', async () => {
+    const getProcessRss = jest.fn(async () => 3072 * MB);
+    const getRssBytes = jest.fn();
+    const getDeviceInfo = jest.fn();
+    const device = loadDevice({ getProcessRss, getRssBytes, getDeviceInfo });
+
+    await expect(device.getAndroidRssBytes()).resolves.toBe(3072 * MB);
+    expect(getProcessRss).toHaveBeenCalledTimes(1);
+    expect(getRssBytes).not.toHaveBeenCalled();
+    expect(getDeviceInfo).not.toHaveBeenCalled();
+  });
+
+  it('keeps the last sample when both native probes fail, then recovers', async () => {
+    // The legacy alias would just repeat the same failed probes.
+    const getProcessRss = jest
+      .fn()
+      .mockResolvedValueOnce(512 * MB)
+      .mockRejectedValueOnce(new Error('RSS_ERR'))
+      .mockResolvedValueOnce(0)
+      .mockResolvedValueOnce(640 * MB);
+    const getRssBytes = jest.fn();
+    const getDeviceInfo = jest.fn();
+    const device = loadDevice({ getProcessRss, getRssBytes, getDeviceInfo });
+    const onSample = jest.fn();
+    const logError = jest.fn();
+    const sampler = new RssSampler({
+      sample: device.getAndroidRssBytes,
+      onSample,
+      logError,
+    });
+    jest.useFakeTimers();
+    try {
+      sampler.start();
+      await jest.advanceTimersByTimeAsync(2 * DEFAULT_RSS_SAMPLE_INTERVAL_MS);
+      expect(onSample.mock.calls).toEqual([[512 * MB]]);
+      expect(logError).toHaveBeenCalledTimes(2);
+      expect(logError).toHaveBeenLastCalledWith(expect.any(String), null);
+      expect(getRssBytes).not.toHaveBeenCalled();
+      expect(getDeviceInfo).not.toHaveBeenCalled();
+
+      await jest.advanceTimersByTimeAsync(DEFAULT_RSS_SAMPLE_INTERVAL_MS);
+      expect(onSample.mock.calls).toEqual([[512 * MB], [640 * MB]]);
+    } finally {
+      sampler.dispose();
+      jest.useRealTimers();
+    }
+  });
+
+  it.each([0, 512 * MB])(
+    'uses the default only for missing startup RSS, keeping the device profile (%p)',
+    async rssBytes => {
+      const profile = { totalRamBytes: 4096 * MB, gpuAccel: false };
+      const getDeviceInfo = jest.fn(async () => ({ ...profile, rssBytes }));
+      const device = loadDevice({ getDeviceInfo });
+
+      await expect(device.getAndroidDeviceInfo()).resolves.toEqual({
+        ...profile,
+        rssBytes: rssBytes || 256 * MB,
+      });
+      await expect(device.getAndroidRssBytes()).resolves.toBe(rssBytes || null);
+    },
+  );
+
+  it('prefers the lightweight getRssBytes method on builds without getProcessRss', async () => {
     const getRssBytes = jest.fn(async () => 512 * MB);
     const getDeviceInfo = jest.fn(async () => ({ rssBytes: 1 * MB }));
     const device = loadDevice({ getRssBytes, getDeviceInfo });
@@ -105,7 +169,7 @@ describe('getAndroidRssBytes', () => {
     await expect(device.getAndroidRssBytes()).resolves.toBeNull();
   });
 
-  it('returns null when the module exposes neither RSS path', async () => {
+  it('returns null when the module exposes no RSS path', async () => {
     const device = loadDevice({ getPowerState: jest.fn() });
     await expect(device.getAndroidRssBytes()).resolves.toBeNull();
   });
@@ -147,9 +211,24 @@ describe('MnemoDeviceModule RSS native contract', () => {
   const kt = fs.readFileSync(DEVICE_MODULE, 'utf8');
   const flat = kt.replace(/\s+/g, ' ');
 
-  it('exposes a lightweight getRssBytes that reuses getDeviceInfo’s PSS expression', () => {
-    expect(flat).toContain('fun getRssBytes(promise: Promise)');
-    expect(flat).toContain('(Debug.getPss() * 1024L).toDouble()');
+  it('reads total PSS for this PID and converts KB to bytes with 64-bit arithmetic', () => {
+    expect(flat).toContain('getProcessMemoryInfo(intArrayOf(Process.myPid()))');
+    expect(flat).toContain('firstOrNull()?.totalPss');
+    expect(flat).toContain('return pssKb * 1024L');
+  });
+
+  it('falls back to Debug only on a zero or failed ActivityManager read in a debuggable app', () => {
+    expect(flat).toContain('catch (_: Exception) { 0L }');
+    expect(flat).toContain('ApplicationInfo.FLAG_DEBUGGABLE');
+    expect(flat).toContain('if (amKb == 0L && debuggable) Debug.getPss() else amKb');
+    expect(kt.match(/Debug\.getPss\(\)/g)).toHaveLength(1);
+  });
+
+  it('shares the probe between startup, getProcessRss and its legacy alias', () => {
+    expect(flat).toContain('val rssBytes = readProcessRssBytes(am)');
+    expect(flat).toContain('@ReactMethod fun getProcessRss(promise: Promise)');
+    expect(flat).toContain('promise.resolve(readProcessRssBytes().toDouble())');
+    expect(flat).toContain('@ReactMethod fun getRssBytes(promise: Promise) = getProcessRss(promise)');
     expect(flat).toContain('promise.reject("RSS_ERR", e)');
   });
 });

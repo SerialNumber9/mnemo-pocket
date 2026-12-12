@@ -28,14 +28,23 @@ const nativeMod = NativeModules.MnemoDevice as
       getDeviceInfo(): Promise<AndroidDeviceSnapshot>;
       getPowerState(): Promise<PowerState>;
       getFreeSpace?(path: string): Promise<number>;
+      getProcessRss?(): Promise<number>;
       getRssBytes?(): Promise<number>;
     }
   | undefined;
 
+function validRssBytes(bytes: unknown): number | null {
+  return typeof bytes === 'number' && Number.isFinite(bytes) && bytes > 0 ? bytes : null;
+}
+
 export async function getAndroidDeviceInfo(): Promise<AndroidDeviceSnapshot> {
   if (!nativeMod?.getDeviceInfo) return FALLBACK;
   try {
-    return await nativeMod.getDeviceInfo();
+    const snapshot = await nativeMod.getDeviceInfo();
+    // Only startup lacks a previous sample. Keep the rest of the real device profile.
+    return validRssBytes(snapshot.rssBytes) === null
+      ? { ...snapshot, rssBytes: FALLBACK.rssBytes }
+      : snapshot;
   } catch {
     return FALLBACK;
   }
@@ -72,37 +81,19 @@ export async function getFreeDiskBytes(path: string): Promise<number | null> {
 /**
  * Current process RSS in bytes, for the periodic foreground sampler.
  *
- * Prefers the lightweight `getRssBytes` method. Older native builds only expose
- * `getDeviceInfo`, so this falls back to that snapshot's `rssBytes` (a full
- * device-info read, but the same number). Returns `null` when neither path
- * yields a finite, strictly-positive byte count — non-Android runtimes, mocks,
- * failures, or `Debug.getPss()` reporting 0 for a non-debuggable process.
- * Callers must treat `null` as "unknown" and keep their previous value.
+ * Native code already handles the Debug fallback. Try older entry points only
+ * when the newer one is missing, so a failed sample stays unknown and the
+ * sampler keeps its previous value.
  */
 export async function getAndroidRssBytes(): Promise<number | null> {
-  const valid = (bytes: unknown): bytes is number =>
-    typeof bytes === 'number' && Number.isFinite(bytes) && bytes > 0;
-
-  if (nativeMod?.getRssBytes) {
-    try {
-      const bytes = await nativeMod.getRssBytes();
-      return valid(bytes) ? bytes : null;
-    } catch {
-      return null;
-    }
+  try {
+    if (nativeMod?.getProcessRss) return validRssBytes(await nativeMod.getProcessRss());
+    if (nativeMod?.getRssBytes) return validRssBytes(await nativeMod.getRssBytes());
+    const snapshot = await nativeMod?.getDeviceInfo?.();
+    return validRssBytes(snapshot?.rssBytes);
+  } catch {
+    return null;
   }
-
-  // Backward compatibility: an older native module without `getRssBytes`.
-  if (nativeMod?.getDeviceInfo) {
-    try {
-      const snapshot = await nativeMod.getDeviceInfo();
-      return valid(snapshot?.rssBytes) ? snapshot.rssBytes : null;
-    } catch {
-      return null;
-    }
-  }
-
-  return null;
 }
 
 export function subscribeTrimMemory(cb: (level: number) => void): () => void {

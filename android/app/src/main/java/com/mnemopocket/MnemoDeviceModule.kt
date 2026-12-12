@@ -5,10 +5,12 @@ import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.BatteryManager
 import android.os.Debug
+import android.os.Process
 import android.os.StatFs
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
@@ -46,7 +48,7 @@ class MnemoDeviceModule(private val reactCtx: ReactApplicationContext) :
 
       val hasVulkan =
         reactCtx.packageManager.hasSystemFeature(PackageManager.FEATURE_VULKAN_HARDWARE_LEVEL)
-      val rssBytes = Debug.getPss() * 1024L
+      val rssBytes = readProcessRssBytes(am)
 
       val map = Arguments.createMap().apply {
         putDouble("totalRamBytes", mi.totalMem.toDouble())
@@ -63,20 +65,35 @@ class MnemoDeviceModule(private val reactCtx: ReactApplicationContext) :
   }
 
   /**
-   * Lightweight process RSS in bytes for periodic foreground sampling.
-   *
-   * Uses the same expression as `getDeviceInfo` so both paths agree. The
-   * ActivityManager/Vulkan probes stay in `getDeviceInfo`: this method exists so
-   * a 60s refresh does not rebuild the whole device snapshot.
+   * The RSS budget uses PSS as its estimate. Ask the system about our own PID
+   * because the direct Debug probe can report zero in a release process.
    */
+  private fun readProcessRssBytes(manager: ActivityManager? = null): Long {
+    val amKb = try {
+      val am = manager ?: reactCtx.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+      am.getProcessMemoryInfo(intArrayOf(Process.myPid()))
+        .firstOrNull()?.totalPss?.toLong() ?: 0L
+    } catch (_: Exception) {
+      0L
+    }
+    val debuggable = (reactCtx.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+    val pssKb = if (amKb == 0L && debuggable) Debug.getPss() else amKb
+    // Keep the numeric bridge contract. JS treats zero as an unavailable sample.
+    return pssKb * 1024L
+  }
+
   @ReactMethod
-  fun getRssBytes(promise: Promise) {
+  fun getProcessRss(promise: Promise) {
     try {
-      promise.resolve((Debug.getPss() * 1024L).toDouble())
+      promise.resolve(readProcessRssBytes().toDouble())
     } catch (e: Exception) {
       promise.reject("RSS_ERR", e)
     }
   }
+
+  // Older JS bundles use this name and need the same release-safe probe.
+  @ReactMethod
+  fun getRssBytes(promise: Promise) = getProcessRss(promise)
 
   @ReactMethod
   fun getPowerState(promise: Promise) {
