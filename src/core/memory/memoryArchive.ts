@@ -408,9 +408,9 @@ export async function importMemory(db: SqlDriver, archive: MemoryArchive): Promi
         summary.personasSkipped++;
         continue;
       }
-      // Keep the original persona id: children (and the app's fixed
-      // DEFAULT_PERSONA_ID) reference it, and it is the natural identity of
-      // a persona. Only facts/episodic/triggers get fresh ids.
+      // Keep the original persona id: children reference it, and it is the
+      // natural identity of a persona. Only facts/episodic/triggers get fresh
+      // ids. Import never changes which persona is active.
       await tx.execute(
         `INSERT INTO personas (id, name, base_system_prompt, intimacy, trust, mood_valence,
            energy_level, unresolved_thought, updated_at) VALUES (?,?,?,?,?,?,?,?,?)`,

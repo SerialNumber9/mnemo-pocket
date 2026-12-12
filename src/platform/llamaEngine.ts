@@ -81,6 +81,15 @@ export class LlamaEngine implements InferenceEngine {
     return { tokensLoaded: r.tokens_loaded };
   }
 
+  /**
+   * Clear the KV cache between conversations (llama.rn documents this as the
+   * way to prevent cache contamination). Default arguments keep the data
+   * buffers, which is faster and enough to isolate personas.
+   */
+  async clearCache(): Promise<void> {
+    await this.ctx?.clearCache();
+  }
+
   async embed(text: string): Promise<Float32Array> {
     const r: any = await this.need().embedding(text);
     return Float32Array.from(r.embedding);

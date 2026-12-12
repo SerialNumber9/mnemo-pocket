@@ -431,4 +431,43 @@ describe('ForegroundDrain', () => {
       expect(ctx.run.mock.calls[0]).toEqual([PERSONA, POWER, { force: true }]);
     });
   });
+
+  describe('reset', () => {
+    it('clears the rate gate so the next foreground return drains immediately', async () => {
+      const ctx = setup();
+
+      await ctx.returnToForeground();
+      expect(ctx.run).toHaveBeenCalledTimes(1);
+
+      // Inside the 5-minute gate: skipped.
+      ctx.advance(1_000);
+      await ctx.returnToForeground();
+      expect(ctx.run).toHaveBeenCalledTimes(1);
+
+      // A persona switch forgets the gate: the new persona's backlog is not the
+      // old persona's work.
+      ctx.drain.reset();
+      await ctx.returnToForeground();
+      expect(ctx.run).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not interrupt an in-flight run', async () => {
+      const gate = deferred<DreamReport>();
+      const run = jest.fn<Promise<DreamReport>, RunArgs>(() => gate.promise);
+      const ctx = setup({ run });
+
+      const first = ctx.returnToForeground();
+      await flush();
+      expect(run).toHaveBeenCalledTimes(1);
+
+      ctx.drain.reset();
+      // A reset mid-run must not let a second run start (running is untouched).
+      await ctx.returnToForeground();
+      expect(run).toHaveBeenCalledTimes(1);
+
+      gate.resolve(REPORT);
+      await first;
+      expect(run).toHaveBeenCalledTimes(1);
+    });
+  });
 });

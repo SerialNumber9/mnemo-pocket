@@ -40,6 +40,8 @@ function harness(orchestrator: Partial<AppRuntime['orchestrator']>): Harness {
     ready: true,
     usingMockEngine: true,
     persona: null,
+    activePersonaId: 'default_aki',
+    personas: [],
     messages,
     validFacts: [],
     device: null,
@@ -62,6 +64,7 @@ function harness(orchestrator: Partial<AppRuntime['orchestrator']>): Harness {
     setTierOverride: () => undefined,
     refreshState,
     runDreamNow: async () => null,
+    switchPersona: async () => ({ ok: false as const, reason: 'not_ready' as const }),
   } as unknown as AppRuntime;
   return {
     runtime,

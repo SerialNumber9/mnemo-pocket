@@ -57,6 +57,10 @@ export class SwitchingInferenceEngine implements InferenceEngine {
     return this.target.loadSession(path);
   }
 
+  async clearCache(): Promise<void> {
+    await this.target.clearCache?.();
+  }
+
   async embed(text: string): Promise<Float32Array> {
     if (!this.target.embed) throw new Error('SwitchingInferenceEngine: target does not support embeddings');
     return this.target.embed(text);

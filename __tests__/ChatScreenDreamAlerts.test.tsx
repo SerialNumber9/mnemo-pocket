@@ -37,6 +37,8 @@ function harness(runDreamNow: () => Promise<DreamReport | null>): Harness {
     ready: true,
     usingMockEngine: true,
     persona: null,
+    activePersonaId: 'default_aki',
+    personas: [],
     messages: [],
     validFacts: [],
     device: null,

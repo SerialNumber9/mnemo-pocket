@@ -139,6 +139,19 @@ export class AutoDreamScheduler {
     this.clearForegroundRequest();
   }
 
+  /**
+   * Clear the skipped-tick backoff and cycle budget. Called when the active
+   * persona changes: the backlog of the new persona has not been attempted, so
+   * the old persona's exhausted retries and cycle cap must not carry over. The
+   * already-scheduled timer is left alone — a persona switch never cancels
+   * pending background work.
+   */
+  reset(): void {
+    this.retryDelayMs = this.minRetryMs;
+    this.cycleCount = 0;
+    this.lastSkip = null;
+  }
+
   private scheduleIn(delayMs: number): void {
     if (this.disposed || this.phase !== 'background' || this.timer !== null || this.running) return;
     this.timer = setTimeout(() => {

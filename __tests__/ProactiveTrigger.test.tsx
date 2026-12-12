@@ -112,6 +112,8 @@ function harness(db: SqlDriver): Harness {
     ready: true,
     usingMockEngine: true,
     persona: null,
+    activePersonaId: 'default_aki',
+    personas: [],
     messages,
     validFacts: [],
     device: null,
@@ -126,6 +128,7 @@ function harness(db: SqlDriver): Harness {
     setTierOverride: () => undefined,
     refreshState: async () => undefined,
     runDreamNow: async () => null,
+    switchPersona: async () => ({ ok: false as const, reason: 'not_ready' as const }),
   } as unknown as AppRuntime;
   return {
     runtime,

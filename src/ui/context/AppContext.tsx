@@ -8,9 +8,11 @@ import type { InferenceEngine } from '../../core/inference/InferenceEngine';
 import { MockInferenceEngine } from '../../core/inference/mockEngine';
 import { SwitchingInferenceEngine } from '../../core/inference/switchingEngine';
 import { EpisodicStore } from '../../core/memory/episodicStore';
+import { AppSettingsStore, ACTIVE_PERSONA_KEY } from '../../core/memory/appSettings';
+import { resolveActivePersona } from '../../core/memory/activePersona';
 import { FactStore, type FactNode } from '../../core/memory/factStore';
 import { MessageStore, type Message } from '../../core/memory/messageStore';
-import { DEFAULT_PERSONA_ID, PersonaStore, type Persona } from '../../core/memory/personaStore';
+import { PersonaStore, type Persona } from '../../core/memory/personaStore';
 import { TriggerStore } from '../../core/memory/triggerStore';
 import { ChatOrchestrator } from '../../core/orchestrator/chatOrchestrator';
 import { ResourceMutex } from '../../core/runtime/resourceMutex';
@@ -31,10 +33,25 @@ import { ModelDownloadCoordinator, allDownloadableModels, type DownloadState } f
 import { openMemoryCore } from '../../platform/opSqliteDriver';
 import { RssSampler } from '../../platform/rssSampler';
 
+export type SwitchFailureReason =
+  | 'not_ready'
+  | 'generating'
+  | 'background_busy'
+  | 'same_persona'
+  | 'unknown_persona';
+
+export type SwitchResult =
+  | { ok: true; persona: Persona }
+  | { ok: false; reason: SwitchFailureReason };
+
 export interface AppRuntime {
   ready: boolean;
   usingMockEngine: boolean;
   persona: Persona | null;
+  /** The persisted active persona id; null before startup resolves it. */
+  activePersonaId: string | null;
+  /** Every persona in the database, for the Memory Inspector's switch list. */
+  personas: Persona[];
   messages: Message[];
   validFacts: FactNode[];
   device: AndroidDeviceSnapshot | null;
@@ -49,6 +66,11 @@ export interface AppRuntime {
   setTierOverride: (t: DeviceTier) => void;
   refreshState: () => Promise<void>;
   runDreamNow: () => Promise<DreamReport | null>;
+  /**
+   * Makes `id` the active persona. The authority lives here, not in the UI's
+   * disabled prop: generation and background extraction are both refused here.
+   */
+  switchPersona: (id: string) => Promise<SwitchResult>;
   /** Process-wide front/back model mutex; UI actions that run the engine must hold it. */
   mutex: ResourceMutex;
 }
@@ -67,6 +89,8 @@ function installedSignature(fileNames: string[]): string {
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [ready, setReady] = useState(false);
   const [persona, setPersona] = useState<Persona | null>(null);
+  const [activePersonaId, setActivePersonaId] = useState<string | null>(null);
+  const [personasList, setPersonasList] = useState<Persona[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [validFacts, setValidFacts] = useState<FactNode[]>([]);
   const [device, setDevice] = useState<AndroidDeviceSnapshot | null>(null);
@@ -116,14 +140,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     triggers: TriggerStore;
     dreamer: BackgroundDreamer;
     orchestrator: ChatOrchestrator;
+    settings: AppSettingsStore;
   } | null>(null);
 
-  // Auto-dream reads the current persona through a ref so a scheduler created
-  // once per store set always sees the latest persona without resubscribing.
+  // Single source of truth for "which persona" across the app. Auto-dream and
+  // the drain read it through a ref; refreshState/results read the state. The
+  // ref is written on switch so callbacks captured before the re-render already
+  // see the new id.
   const personaIdRef = useRef<string | null>(null);
-  useEffect(() => {
-    personaIdRef.current = persona?.id ?? null;
-  }, [persona]);
 
   const autoDreamRef = useRef<AutoDreamScheduler | null>(null);
   // Catches up the extraction backlog when the user returns to the foreground:
@@ -153,15 +177,48 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const refreshState = useCallback(async () => {
     if (!stores) return;
-    const [p, msgs, vf] = await Promise.all([
-      stores.personas.get(DEFAULT_PERSONA_ID),
-      stores.messages.recent(DEFAULT_PERSONA_ID, 50),
-      stores.facts.listValid(DEFAULT_PERSONA_ID),
+    const pid = personaIdRef.current;
+    // Stores exist but no persona is resolved yet: read nothing instead of
+    // guessing an id. The init path calls refreshState once the id is set.
+    if (!pid) return;
+    const [p, msgs, vf, all] = await Promise.all([
+      stores.personas.get(pid),
+      stores.messages.recent(pid, 50),
+      stores.facts.listValid(pid),
+      stores.personas.list(),
     ]);
     setPersona(p);
     setMessages(msgs);
     setValidFacts(vf);
+    setPersonasList(all);
   }, [stores]);
+
+  /**
+   * Builds the foreground orchestrator for a persona. Kept as a callback so a
+   * persona switch can construct a fresh instance (and drop the old one's
+   * prefetch cache) without duplicating the dependency list.
+   */
+  const buildOrchestrator = useCallback(
+    (
+      personaId: string,
+      s: { personas: PersonaStore; messages: MessageStore; facts: FactStore; episodic: EpisodicStore },
+    ): ChatOrchestrator => {
+      const dev = deviceRef.current;
+      return new ChatOrchestrator({
+        personaId,
+        personas: s.personas,
+        messages: s.messages,
+        facts: s.facts,
+        episodic: s.episodic,
+        engine,
+        mutex,
+        nCtx: dev ? profileDevice(dev).nCtx : TIERS[2].nCtx,
+        snapshotDir: dev?.snapshotsDir,
+        ensureForegroundModel: async () => (await backgroundHooksRef.current?.ensureForeground()) ?? false,
+      });
+    },
+    [engine, mutex],
+  );
 
   /**
    * (Re)builds the dreamer's background-model swap hooks for a resolved set of
@@ -569,9 +626,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           if (alive) setEmbedderRssBytes(EMBEDDER_RSS_BYTES);
         }
         const triggers = new TriggerStore(db);
-        await personas.ensureDefault();
+        const settings = new AppSettingsStore(db);
+        // The active persona is a persisted fact, not a constant. resolve keeps
+        // the stored persona when it still exists, otherwise falls back to the
+        // default one (and writes that back).
+        const activePersona = await resolveActivePersona({ personas, settings });
+        personaIdRef.current = activePersona.id;
 
-        const prof = profileDevice(dev);
         // Tier 2/3 may swap to the dedicated background GGUF for a dream; Tier 1
         // shares one model and gets no hooks. Only wire swap hooks once a real
         // GGUF is actually bound, otherwise the mock engine is in use. The
@@ -579,14 +640,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         // dereference `backgroundHooksRef.current` at call time instead of
         // capturing one instance.
         const orchestrator = new ChatOrchestrator({
-          personaId: DEFAULT_PERSONA_ID,
+          personaId: activePersona.id,
           personas,
           messages: msgStore,
           facts,
           episodic,
           engine,
           mutex,
-          nCtx: prof.nCtx,
+          nCtx: profileDevice(dev).nCtx,
           snapshotDir: dev.snapshotsDir,
           ensureForegroundModel: async () => (await backgroundHooksRef.current?.ensureForeground()) ?? false,
         });
@@ -631,7 +692,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           getPersonaId: () => personaIdRef.current,
           isMockEngine: () => mockEngineRef.current,
           hasBacklog: async () => {
-            const rows = await msgStore.listUnextracted(DEFAULT_PERSONA_ID, 1);
+            const pid = personaIdRef.current;
+            if (!pid) return false;
+            const rows = await msgStore.listUnextracted(pid, 1);
             return rows.length > 0;
           },
           isForegroundBusy: () => orchestratorRef.current?.isGenerating ?? false,
@@ -641,7 +704,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           },
         });
         orchestratorRef.current = orchestrator;
-        setStores({ personas, messages: msgStore, facts, episodic, triggers, dreamer, orchestrator });
+        setStores({ personas, messages: msgStore, facts, episodic, triggers, dreamer, orchestrator, settings });
+        setActivePersonaId(activePersona.id);
         // Stores are live: tell headless ticks to stand down (case A). The
         // registration is permanent for this provider's lifetime; only the
         // cleanup below removes it.
@@ -720,10 +784,62 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       return skipped;
     }
     const power = await getAndroidPowerState();
-    const report = await stores.dreamer.run(DEFAULT_PERSONA_ID, power, { force: true });
+    const pid = personaIdRef.current;
+    if (!pid) return null;
+    const report = await stores.dreamer.run(pid, power, { force: true });
     await refreshState();
     return report;
   }, [stores, refreshState, useRealEngine]);
+
+  /**
+   * Active-persona switch. The authority is here rather than in the UI's
+   * `disabled` prop: a non-rerendering screen keeps a stale enabled button, and
+   * `mutex.current` is not reactive, so the check has to happen at call time.
+   *
+   * No engine operation happens here (no load/unload/clearCache). The KV cleanup
+   * belongs to the next reply, where the orchestrator notices the persona
+   * changed. The foreground mutex is taken only to confirm no dream holds the
+   * engine, and covers the short DB/plumbing steps below.
+   */
+  const switchPersona = useCallback(
+    async (id: string): Promise<SwitchResult> => {
+      const s = stores;
+      if (!s) return { ok: false, reason: 'not_ready' };
+      if (id === personaIdRef.current) return { ok: false, reason: 'same_persona' };
+      if (orchestratorRef.current?.isGenerating) return { ok: false, reason: 'generating' };
+      if (!mutex.acquireForeground()) return { ok: false, reason: 'background_busy' };
+      try {
+        const target = await s.personas.get(id);
+        if (!target) return { ok: false, reason: 'unknown_persona' };
+
+        // Persist first, then swap memory: a crash between the two leaves the
+        // database naming the new persona, which the next startup resolves.
+        await s.settings.set(ACTIVE_PERSONA_KEY, id);
+
+        // Old instance disposed so its prefetch cache and KV markers die with
+        // it; the new one starts cold for the new persona.
+        const previous = s.orchestrator;
+        const next = buildOrchestrator(id, s);
+        previous.dispose();
+
+        // Backlog and backoff belong to a persona: the new one must get a
+        // prompt drain on the next foreground return, not inherit the old
+        // persona's rate gate.
+        foregroundDrainRef.current?.reset();
+        autoDreamRef.current?.reset();
+
+        personaIdRef.current = id;
+        orchestratorRef.current = next;
+        setStores({ ...s, orchestrator: next });
+        setActivePersonaId(id);
+        await refreshState();
+        return { ok: true, persona: target };
+      } finally {
+        mutex.releaseForeground();
+      }
+    },
+    [stores, mutex, buildOrchestrator, refreshState],
+  );
 
   const memoryHealthy = !memoryWarning && (!device || isMemoryHealthy(device, device.rssBytes, embedderRssBytes));
 
@@ -731,6 +847,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     ready,
     usingMockEngine: !useRealEngine,
     persona,
+    activePersonaId,
+    personas: personasList,
     messages,
     validFacts,
     device,
@@ -745,6 +863,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setTierOverride,
     refreshState,
     runDreamNow,
+    switchPersona,
     mutex,
   };
 

@@ -474,4 +474,57 @@ describe('AutoDreamScheduler', () => {
       expect(ctx.scheduler.lastSkipReason).toBeNull();
     });
   });
+
+  describe('reset', () => {
+    it('restores the backoff floor without cancelling the pending timer', async () => {
+      const attempts: number[] = [];
+      const ctx = setup({ power: LOW_BATTERY, scheduler: { minRetryMs: 1_000, maxRetryMs: 2_000 } });
+      ctx.getPowerState.mockImplementation(async () => {
+        attempts.push(ctx.now());
+        return ctx.power;
+      });
+
+      // Grace tick at 60s, then one retry at 1s and one at 2s: the backoff has
+      // grown to the 2s ceiling and a retry is pending for 2s from the last tick.
+      ctx.background();
+      await ctx.advance(60_000);
+      await ctx.advance(1_000);
+      await ctx.advance(2_000);
+      expect(attempts).toEqual([60_000, 61_000, 63_000]);
+      expect(ctx.scheduler.lastSkipReason).toBe('mutex_denied');
+
+      // Reset must not touch the timer already armed for 2s: the tick still
+      // fires at exactly 65_000. It then backs off from the 1s floor again, so
+      // the following tick lands at 66_000 rather than 67_000.
+      ctx.scheduler.reset();
+      expect(ctx.scheduler.lastSkipReason).toBeNull();
+      await ctx.advance(2_000);
+      await ctx.advance(1_000);
+      expect(attempts).toEqual([60_000, 61_000, 63_000, 65_000, 66_000]);
+    });
+
+    it('resets the backoff, cycle budget and skip reason', async () => {
+      const ctx = setup({ scheduler: { maxCycles: 2, minIntervalMs: 5_000 } });
+      ctx.run.mockResolvedValue(FULL_REPORT);
+
+      ctx.background();
+      await ctx.advance(60_000);
+      await ctx.advance(5_000);
+      expect(ctx.run).toHaveBeenCalledTimes(2);
+
+      // Internals after two completed rounds: the budget is spent.
+      const internals = ctx.scheduler as unknown as {
+        retryDelayMs: number;
+        cycleCount: number;
+        lastSkip: string | null;
+      };
+      expect(internals.cycleCount).toBe(2);
+
+      ctx.scheduler.reset();
+      expect(internals.retryDelayMs).toBe(60_000);
+      expect(internals.cycleCount).toBe(0);
+      expect(internals.lastSkip).toBeNull();
+      expect(ctx.scheduler.lastSkipReason).toBeNull();
+    });
+  });
 });

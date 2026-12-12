@@ -71,6 +71,10 @@ export class MockInferenceEngine implements InferenceEngine {
   async loadSession(_path: string): Promise<{ tokensLoaded: number }> {
     return { tokensLoaded: 64 };
   }
+
+  async clearCache(): Promise<void> {
+    // No KV state to drop in the demo engine; tests can still assert the call.
+  }
 }
 
 function extractHeuristicFacts(prompt: string) {

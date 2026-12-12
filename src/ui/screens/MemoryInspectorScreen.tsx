@@ -18,7 +18,7 @@ import {
   type ImportSummary,
   type MemoryArchive,
 } from '../../core/memory/memoryArchive';
-import { DEFAULT_PERSONA_ID, moodLabelFromValence } from '../../core/memory/personaStore';
+import { moodLabelFromValence } from '../../core/memory/personaStore';
 import {
   nativeArchiveFileSystem,
   listArchiveExports as defaultListArchiveExports,
@@ -30,7 +30,16 @@ import {
 import { getMemoryDb } from '../../platform/opSqliteDriver';
 import { useApp } from '../context/AppContext';
 
-type SubTab = 'profile' | 'episodic' | 'uncertain' | 'locked' | 'timeline' | 'mood';
+type SubTab = 'profile' | 'episodic' | 'uncertain' | 'locked' | 'timeline' | 'mood' | 'personas';
+
+/** Chinese copy for each refused switch, keyed by the authoritative reason. */
+const SWITCH_REFUSED_COPY: Record<string, string> = {
+  generating: '正在生成回复，生成结束后再切换。',
+  background_busy: '后台整理记忆中，稍后再切换。',
+  unknown_persona: '人设不存在，可能已被删除。',
+  not_ready: '记忆库尚未就绪，请稍后再试。',
+  same_persona: '已经是当前人设。',
+};
 
 /** Local `YYYY-MM-DD HH:mm` — RN/Hermes ships no reliable Intl in every build. */
 export function formatOccurredAt(ts: number): string {
@@ -67,7 +76,18 @@ function summaryText(s: ImportSummary): string {
 }
 
 export function MemoryInspectorScreen({ deps }: { deps?: Partial<MemoryArchiveDeps> } = {}) {
-  const { persona, validFacts, facts, device, refreshState } = useApp();
+  const {
+    persona,
+    activePersonaId,
+    personas: personaOptions,
+    validFacts,
+    facts,
+    device,
+    refreshState,
+    switchPersona,
+    mutex,
+    orchestrator,
+  } = useApp();
   const [sub, setSub] = useState<SubTab>('profile');
   const [editing, setEditing] = useState<FactNode | null>(null);
   const [draft, setDraft] = useState('');
@@ -84,19 +104,19 @@ export function MemoryInspectorScreen({ deps }: { deps?: Partial<MemoryArchiveDe
   );
 
   const loadEpisodic = useCallback(async () => {
-    if (!episodicStore) return;
-    setEpisodic(await episodicStore.list(DEFAULT_PERSONA_ID));
-  }, [episodicStore]);
+    if (!episodicStore || !activePersonaId) return;
+    setEpisodic(await episodicStore.list(activePersonaId));
+  }, [episodicStore, activePersonaId]);
 
   const loadUncertain = useCallback(async () => {
-    if (!facts) return;
-    setUncertainFacts(await facts.listUncertain(DEFAULT_PERSONA_ID));
-  }, [facts]);
+    if (!facts || !activePersonaId) return;
+    setUncertainFacts(await facts.listUncertain(activePersonaId));
+  }, [facts, activePersonaId]);
 
   const loadLocked = useCallback(async () => {
-    if (!facts) return;
-    setLockedFacts(await facts.listLocked(DEFAULT_PERSONA_ID));
-  }, [facts]);
+    if (!facts || !activePersonaId) return;
+    setLockedFacts(await facts.listLocked(activePersonaId));
+  }, [facts, activePersonaId]);
 
   useEffect(() => {
     loadEpisodic().catch(() => undefined);
@@ -105,6 +125,8 @@ export function MemoryInspectorScreen({ deps }: { deps?: Partial<MemoryArchiveDe
   }, [loadEpisodic, loadUncertain, loadLocked]);
   const [archiveBusy, setArchiveBusy] = useState(false);
   const [archiveMessage, setArchiveMessage] = useState<string | null>(null);
+  /** Personas added by the last import; drives the "查看人设" shortcut. */
+  const [importedPersonasAdded, setImportedPersonasAdded] = useState(0);
   const [importOpen, setImportOpen] = useState(false);
   const [importPath, setImportPath] = useState('');
   const [listing, setListing] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
@@ -152,10 +174,14 @@ export function MemoryInspectorScreen({ deps }: { deps?: Partial<MemoryArchiveDe
       setArchiveMessage('记忆库尚未就绪，请稍后再试');
       return;
     }
+    if (!activePersonaId) {
+      setArchiveMessage('记忆库尚未就绪');
+      return;
+    }
     setArchiveBusy(true);
     setArchiveMessage(null);
     try {
-      const archive = await actions.exportMemory(db, DEFAULT_PERSONA_ID);
+      const archive = await actions.exportMemory(db, activePersonaId);
       const path = await actions.writeArchive(archive);
       setArchiveMessage(`已导出到：${path}`);
     } catch (e) {
@@ -178,7 +204,10 @@ export function MemoryInspectorScreen({ deps }: { deps?: Partial<MemoryArchiveDe
       const summary = await actions.importMemory(db, archive);
       setArchiveMessage(summaryText(summary));
       setImportOpen(false);
+      // Import never switches the active persona; refresh only so the new
+      // personas show up in the switch list below.
       await refreshState();
+      setImportedPersonasAdded(summary.personasAdded);
     } catch (e) {
       setArchiveMessage(`导入失败：${errorMessage(e)}`);
     } finally {
@@ -187,19 +216,31 @@ export function MemoryInspectorScreen({ deps }: { deps?: Partial<MemoryArchiveDe
   };
 
   const openHistory = async (f: FactNode) => {
-    if (!facts) return;
-    const nodes = await facts.history(DEFAULT_PERSONA_ID, f.entity, f.attribute);
+    if (!facts || !activePersonaId) return;
+    const nodes = await facts.history(activePersonaId, f.entity, f.attribute);
     setTimeline({ title: `${f.entity}.${f.attribute}`, nodes });
     setSub('timeline');
   };
 
   const saveEdit = async () => {
-    if (editing && facts && draft.trim()) {
-      await facts.userEdit(DEFAULT_PERSONA_ID, editing.entity, editing.attribute, draft.trim());
+    if (editing && facts && activePersonaId && draft.trim()) {
+      await facts.userEdit(activePersonaId, editing.entity, editing.attribute, draft.trim());
       await refreshState();
       await loadLocked();
     }
     setEditing(null);
+  };
+
+  // Switch is refused by AppContext itself; this is only the visible hint.
+  // `mutex.current` is not reactive, so a stale screen may still show enabled —
+  // the authoritative check is inside switchPersona.
+  const switchBusy = mutex.current !== 'none' || (orchestrator?.isGenerating ?? false);
+
+  const requestSwitch = async (id: string) => {
+    const result = await switchPersona(id);
+    if (!result.ok) {
+      Alert.alert('无法切换人设', SWITCH_REFUSED_COPY[result.reason] ?? '暂时无法切换。');
+    }
   };
 
   const deleteFact = (f: FactNode) => {
@@ -266,6 +307,7 @@ export function MemoryInspectorScreen({ deps }: { deps?: Partial<MemoryArchiveDe
     ['locked', '已锁定'],
     ['timeline', '演变时间线'],
     ['mood', '情绪仪表盘'],
+    ['personas', `人设${personaOptions.length ? ` (${personaOptions.length})` : ''}`],
   ];
 
   return (
@@ -290,6 +332,11 @@ export function MemoryInspectorScreen({ deps }: { deps?: Partial<MemoryArchiveDe
             </TouchableOpacity>
           </View>
           {archiveMessage ? <Text style={styles.meta}>{archiveMessage}</Text> : null}
+          {importedPersonasAdded > 0 ? (
+            <TouchableOpacity onPress={() => setSub('personas')}>
+              <Text style={styles.link}>查看人设 ({personaOptions.length})</Text>
+            </TouchableOpacity>
+          ) : null}
         </View>
 
         {sub === 'profile' && (
@@ -407,6 +454,34 @@ export function MemoryInspectorScreen({ deps }: { deps?: Partial<MemoryArchiveDe
             </View>
           ) : (
             <Text style={styles.empty}>在「有效画像」中点击任意条目的「演变 →」查看覆写历史。</Text>
+          )
+        )}
+
+        {sub === 'personas' && (
+          personaOptions.length === 0 ? (
+            <Text style={styles.empty}>暂无人设。导入一份记忆备份后，人设会出现在这里。</Text>
+          ) : (
+            personaOptions.map(p => {
+              const isActive = p.id === activePersonaId;
+              return (
+                <View key={p.id} style={styles.card}>
+                  <View style={styles.cardRow}>
+                    <Text style={styles.val}>
+                      {p.name}
+                      {isActive ? ' · 当前' : ''}
+                    </Text>
+                    {isActive ? (
+                      <Text style={styles.badge}>使用中</Text>
+                    ) : (
+                      <TouchableOpacity onPress={() => requestSwitch(p.id)} disabled={switchBusy}>
+                        <Text style={[styles.link, switchBusy && styles.disabled]}>切换</Text>
+                      </TouchableOpacity>
+                    )}
+                  </View>
+                  <Text style={styles.meta}>{p.id}</Text>
+                </View>
+              );
+            })
           )
         )}
 
