@@ -177,6 +177,33 @@ class MnemoDeviceModule(private val reactCtx: ReactApplicationContext) :
     }
   }
 
+  /** Lists `.json` export files under app-private `<filesDir>/<subDir>`, newest first. */
+  @ReactMethod
+  fun listArchiveExports(subDir: String, promise: Promise) {
+    try {
+      val array = Arguments.createArray()
+      val dir = resolveAppPrivate("${reactCtx.filesDir.absolutePath}/$subDir")
+      if (dir.isDirectory) {
+        dir
+          .listFiles()
+          ?.filter { it.isFile && it.name.endsWith(".json") }
+          ?.sortedWith(compareByDescending<File> { it.lastModified() }.thenByDescending { it.name })
+          ?.forEach { file ->
+            array.pushMap(
+              Arguments.createMap().apply {
+                putString("name", file.name)
+                putDouble("size", file.length().toDouble())
+                putDouble("mtimeMs", file.lastModified().toDouble())
+              }
+            )
+          }
+      }
+      promise.resolve(array)
+    } catch (e: Exception) {
+      promise.reject("ARCHIVE_FS_ERR", e)
+    }
+  }
+
   /**
    * Resolves a user-supplied path and refuses anything outside `filesDir`.
    * The UI only ever shows app-private paths, but this guards a hand-typed

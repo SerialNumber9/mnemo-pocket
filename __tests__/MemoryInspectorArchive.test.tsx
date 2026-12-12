@@ -242,3 +242,150 @@ describe('MemoryInspectorScreen backup actions', () => {
     await ReactTestRenderer.act(async () => tree.unmount());
   });
 });
+
+const EXPORTS_DIR = '/data/user/0/com.mnemopocket/files/exports';
+
+function exportEntry(name: string, mtimeMs: number) {
+  return { name, path: `${EXPORTS_DIR}/${name}`, size: 42, mtimeMs };
+}
+
+describe('MemoryInspectorScreen export listing', () => {
+  beforeEach(() => mockedUseApp.mockReset());
+
+  it('lists injected exports newest first when the import modal opens', async () => {
+    const listExports = jest.fn(async () => [
+      exportEntry('mnemo-export-new.json', Date.UTC(2026, 11, 12, 10, 0)),
+      exportEntry('mnemo-export-old.json', Date.UTC(2026, 11, 11, 10, 0)),
+    ]);
+    const tree = await render({ getDb: () => fakeDb, listExports }, runtime());
+
+    await ReactTestRenderer.act(async () => {
+      findTouchable(tree, '导入记忆').props.onPress();
+    });
+
+    expect(listExports).toHaveBeenCalledWith('/data/user/0/com.mnemopocket/files/models');
+    const body = texts(tree);
+    const newest = body.indexOf('mnemo-export-new.json');
+    const older = body.indexOf('mnemo-export-old.json');
+    expect(newest).toBeGreaterThanOrEqual(0);
+    expect(older).toBeGreaterThan(newest);
+    await ReactTestRenderer.act(async () => tree.unmount());
+  });
+
+  it('fills the typed path from a tapped row, then imports that path', async () => {
+    const readArchive = jest.fn(async () => emptyArchive());
+    const importMemory = jest.fn(async () => ({
+      personasAdded: 0,
+      personasSkipped: 0,
+      factsAdded: 0,
+      factsSkipped: 0,
+      episodicAdded: 0,
+      episodicSkipped: 0,
+      triggersAdded: 0,
+      triggersSkipped: 0,
+    }));
+    const tree = await render(
+      {
+        getDb: () => fakeDb,
+        readArchive,
+        importMemory,
+        listExports: async () => [
+          exportEntry('mnemo-export-new.json', 2000),
+          exportEntry('mnemo-export-old.json', 1000),
+        ],
+      },
+      runtime(),
+    );
+
+    await ReactTestRenderer.act(async () => {
+      findTouchable(tree, '导入记忆').props.onPress();
+    });
+    await ReactTestRenderer.act(async () => {
+      findTouchable(tree, 'mnemo-export-old.json').props.onPress();
+    });
+    const input = tree.root.findAllByType(TextInput).find(n => n.props.autoCapitalize === 'none');
+    expect(input!.props.value).toBe(`${EXPORTS_DIR}/mnemo-export-old.json`);
+    expect(readArchive).not.toHaveBeenCalled();
+
+    await ReactTestRenderer.act(async () => {
+      findTouchable(tree, '开始导入').props.onPress();
+    });
+    expect(readArchive).toHaveBeenCalledWith(`${EXPORTS_DIR}/mnemo-export-old.json`);
+    await ReactTestRenderer.act(async () => tree.unmount());
+  });
+
+  it('explains an empty exports directory', async () => {
+    const tree = await render(
+      { getDb: () => fakeDb, listExports: async () => [] },
+      runtime(),
+    );
+    await ReactTestRenderer.act(async () => {
+      findTouchable(tree, '导入记忆').props.onPress();
+    });
+    expect(texts(tree)).toContain('exports 目录里还没有导出文件，先导出一份吧。');
+    await ReactTestRenderer.act(async () => tree.unmount());
+  });
+
+  it('shows the listing error and still imports a typed path', async () => {
+    const readArchive = jest.fn(async () => emptyArchive());
+    const tree = await render(
+      {
+        getDb: () => fakeDb,
+        readArchive,
+        importMemory: async () => ({
+          personasAdded: 0,
+          personasSkipped: 0,
+          factsAdded: 0,
+          factsSkipped: 0,
+          episodicAdded: 0,
+          episodicSkipped: 0,
+          triggersAdded: 0,
+          triggersSkipped: 0,
+        }),
+        listExports: async () => {
+          throw new Error('路径必须位于应用私有目录内');
+        },
+      },
+      runtime(),
+    );
+
+    await ReactTestRenderer.act(async () => {
+      findTouchable(tree, '导入记忆').props.onPress();
+    });
+    const body = texts(tree);
+    expect(body).toContain('无法读取导出目录：');
+    expect(body).toContain('路径必须位于应用私有目录内');
+
+    const input = tree.root.findAllByType(TextInput).find(n => n.props.autoCapitalize === 'none');
+    await ReactTestRenderer.act(async () => {
+      input!.props.onChangeText('/files/exports/manual.json');
+    });
+    await ReactTestRenderer.act(async () => {
+      findTouchable(tree, '开始导入').props.onPress();
+    });
+    expect(readArchive).toHaveBeenCalledWith('/files/exports/manual.json');
+    await ReactTestRenderer.act(async () => tree.unmount());
+  });
+
+  it('shows a loading line while the listing is pending', async () => {
+    let release!: (entries: ReturnType<typeof exportEntry>[]) => void;
+    const pending = new Promise<ReturnType<typeof exportEntry>[]>(resolve => {
+      release = resolve;
+    });
+    const tree = await render(
+      { getDb: () => fakeDb, listExports: () => pending },
+      runtime(),
+    );
+    await ReactTestRenderer.act(async () => {
+      findTouchable(tree, '导入记忆').props.onPress();
+    });
+    expect(texts(tree)).toContain('正在读取…');
+
+    await ReactTestRenderer.act(async () => {
+      release([exportEntry('mnemo-export-a.json', 1)]);
+      await pending;
+    });
+    expect(texts(tree)).not.toContain('正在读取…');
+    await ReactTestRenderer.act(async () => tree.unmount());
+  });
+});
