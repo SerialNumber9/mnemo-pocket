@@ -5,6 +5,7 @@
   "license": "MIT",
   "scripts": {
     "android": "react-native run-android",
+    "docs:refs": "node scripts/check-doc-refs.mjs",
     "lint": "eslint .",
     "start": "react-native start",
     "test": "jest",

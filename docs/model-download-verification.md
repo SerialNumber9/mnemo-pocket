@@ -72,7 +72,7 @@ now indicates a real render loop rather than slow native initialization.
 
 - `src/core/__tests__/modelDownload.test.ts`, `src/platform/modelDownload.ts`,
   `src/core/device/tiers.ts`: already present from the merged core commit.
-- `__tests__/ModelHubScreen.test.tsx` from `shou/mnemo-ui` replaces the older
+- `00fd583:__tests__/ModelHubScreen.test.tsx` from `shou/mnemo-ui` replaces the older
   context-based hub API with a `downloadController` prop and may conflict with
   `__tests__/ModelHubDownloads.test.tsx` on the hub contract. Drop or rewrite
   this test if the controller-based UI wins the merge.

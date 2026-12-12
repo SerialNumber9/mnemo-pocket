@@ -8,7 +8,7 @@
 > 本机无法证实。因此本分支只落地**默认不生效的空 worker 骨架**，接线动作全部列为下一步。
 
 评估范围：对照本仓库锁定的 RN 0.89.0（`package.json`）、`newArchEnabled=true`
-（`android/gradle.properties:35`）、AGP 9.2.1 / Gradle 9.4.1 / Kotlin 2.3.21
+（`android/gradle.properties`）、AGP 9.2.1 / Gradle 9.4.1 / Kotlin 2.3.21
 （`android/build.gradle`、`android/gradle/wrapper/gradle-wrapper.properties`、
 `node_modules/react-native/gradle/libs.versions.toml`），所有 Android 侧论断均取自
 `node_modules/react-native/ReactAndroid` 的本地源码。凡本地代码无法证实的平台行为一律标注
@@ -16,13 +16,13 @@
 
 ## 1. 现状：提炼只在进程存活的后台窗口运行
 
-- 提炼管线 `BackgroundDreamer`（`src/core/extraction/dreamer.ts:40`）：锁内取
-  `listUnextracted(personaId, 30)`（`src/core/memory/messageStore.ts:45`）→ 一次 384-token
+- 提炼管线 `BackgroundDreamer`（`src/core/extraction/dreamer.ts`）：锁内取
+  `listUnextracted(personaId, 30)`（`src/core/memory/messageStore.ts`）→ 一次 384-token
   JSON 提取 → 最多 3 次 80-token 触发预计算，全程受 `ResourceMutex` 前后台互斥约束
   （`src/core/runtime/resourceMutex.ts`）。
-- 调度 `AutoDreamScheduler`（`src/core/extraction/autoDream.ts:22`）：**只**响应
-  `AppState` 变化（`src/ui/context/AppContext.tsx:581-584`）。进入后台等 60s grace
-  （`BACKGROUND_GRACE_MS`，`resourceMutex.ts:12`），电量/充电门控（`MIN_BATTERY = 0.3`），
+- 调度 `AutoDreamScheduler`（`src/core/extraction/autoDream.ts`）：**只**响应
+  `AppState` 变化（`src/ui/context/AppContext.tsx` 中的 `AppState.addEventListener` → `autoDreamRef.current?.handleAppState`）。进入后台等 60s grace
+  （`BACKGROUND_GRACE_MS`，`src/core/runtime/resourceMutex.ts`），电量/充电门控（`MIN_BATTERY = 0.3`），
   skipped 后指数退避（60s→300s），完成后最多再排 5 轮 drain。
 - 它明确不使用任何后台任务 API：进程被杀（冻结后回收）时本轮提炼中断，剩余 backlog
   （`messages.extracted = 0` 的行）要等到**下一次进程存活的后台窗口**才被消费。这正是
@@ -36,66 +36,66 @@ WorkManager 的 `SystemJobService` 跑在应用主进程里 **[未验证假设�
 源码/AAR 可读；"job 在 app 进程内执行、拉起即先走 Application.onCreate"是 WorkManager 的设计
 约定，无法从本地仓库证实]**。假设成立，则链路为：
 
-1. **进程创建 → `MainApplication.onCreate`**（`android/app/src/main/java/com/mnemopocket/MainApplication.kt:23-26`）
+1. **进程创建 → `MainApplication.onCreate`**（`android/app/src/main/java/com/mnemopocket/MainApplication.kt`）
    调用 `loadReactNative(this)`。该函数是构建期生成的
    `com.facebook.react.ReactNativeApplicationEntryPoint.loadReactNative`，内容为
    `SoLoader.init(context, OpenSourceMergedSoMapping.INSTANCE)` + 新架构时
    `DefaultNewArchitectureEntryPoint.load()` + edge-to-edge flag
-   （`node_modules/@react-native/gradle-plugin/react-native-gradle-plugin/src/main/kotlin/com/facebook/react/tasks/GenerateEntryPointTask.kt:84-101`，
-   `IS_NEW_ARCHITECTURE_ENABLED` 由 gradle-plugin 按 `newArchEnabled` 注入
-   `AgpConfiguratorUtils.kt:61`）。**任何**进程启动（含 WorkManager 拉起）都先执行它，
+   （`node_modules/@react-native/gradle-plugin/react-native-gradle-plugin/src/main/kotlin/com/facebook/react/tasks/GenerateEntryPointTask.kt` 的 `generatedFileContentsTemplate`，
+   `IS_NEW_ARCHITECTURE_ENABLED` 由 gradle-plugin 在 `AgpConfiguratorUtils.kt` 的
+   `configureBuildConfigFieldsForApp` 中固定为 `true`）。**任何**进程启动（含 WorkManager 拉起）都先执行它，
    因此 headless 场景下 SoLoader 与 feature flags 的初始化顺序天然满足。
 2. **Worker 触发 headless service**：`HeadlessJsTaskService.onStartCommand` 读取
    `getTaskConfig(intent)` 后调用 `startTask(config)`
-   （`node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/HeadlessJsTaskService.kt:41-48`），
-   `startTask` 先 `acquireWakeLockNow`（PARTIAL_WAKE_LOCK，`HeadlessJsTaskService.kt:67-70, 174-187`），
+   （`node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/HeadlessJsTaskService.kt`），
+   `startTask` 先 `acquireWakeLockNow`（PARTIAL_WAKE_LOCK，`HeadlessJsTaskService.kt`），
    再在 `reactContext == null` 时走 `createReactContextAndScheduleTask`。
 3. **新架构分支直接复用 ReactHost 单例**：`createReactContextAndScheduleTask` 在
    `ReactNativeNewArchitectureFeatureFlags.enableBridgelessArchitecture()` 为 true 时
    `checkNotNull(reactHost)` → `reactHost.addReactInstanceEventListener(...)` →
-   `reactHost.start()`（`HeadlessJsTaskService.kt:139-159`）。其中 `reactHost` 取自
-   `(application as ReactApplication).reactHost`（`HeadlessJsTaskService.kt:124-129`）。
+   `reactHost.start()`（`HeadlessJsTaskService.kt` 的 `createReactContextAndScheduleTask`）。其中 `reactHost` 取自
+   `(application as ReactApplication).reactHost`（`HeadlessJsTaskService.kt` 的 `reactHost` getter）。
    本项目 `MainApplication` 正是 `Application(), ReactApplication`，`reactHost` 为
-   `by lazy { getDefaultReactHost(...) }` 的单例（`MainApplication.kt:10-21`），headless
+   `by lazy { getDefaultReactHost(...) }` 的单例（`android/app/src/main/java/com/mnemopocket/MainApplication.kt` 的 `reactHost`），headless
    service 拿到的就是前台用的同一个 host —— JS bundle、native modules、`MnemoDevice` /
    `MnemoDownload` 包全部复用，不需要第二个实例。
 4. **`reactHost.start()` 在无 Activity 时可用**：`ReactHostImpl.start()` = 在后台线程执行
-   `getOrCreateStartTask()`（`ReactAndroid/src/main/java/com/facebook/react/runtime/ReactHostImpl.kt:182`），
+   `getOrCreateStartTask()`（`ReactAndroid/src/main/java/com/facebook/react/runtime/ReactHostImpl.kt`），
    其核心 `getOrCreateReactInstanceTask()` 创建 `BridgelessReactContext` 与 `ReactInstance`
-   并 `instance.loadJSBundle(bundleLoader)`（`ReactHostImpl.kt:1009-1075`，loadJSBundle
-   在 1058）。整个过程不要求 Activity 存在；`onHostResume` 只会由 Activity 侧调用
-   （`ReactDelegate.onHostResume`，`ReactAndroid/src/main/java/com/facebook/react/ReactDelegate.kt:118-135`），
+   并 `instance.loadJSBundle(bundleLoader)`（`ReactHostImpl.kt`）。
+   整个过程不要求 Activity 存在；`onHostResume` 只会由 Activity 侧调用
+   （`ReactDelegate.onHostResume`，`ReactAndroid/src/main/java/com/facebook/react/ReactDelegate.kt`），
    headless 场景 lifecycle 停在 `BEFORE_CREATE`
-   （`ReactLifecycleStateManager.kt:16-30` + `common/LifecycleState.kt`）。
+   （`ReactLifecycleStateManager.kt` 的 `state` 初值 + `common/LifecycleState.kt`）。
 5. **任务派发给 JS**：context 初始化完成后 ReactHost 触发
-   `onReactContextInitialized` 监听器（`ReactHostImpl.kt:1121-1123`），headless service 在其中
+   `onReactContextInitialized` 监听器（`ReactHostImpl.kt` 的 `lifecycleUpdateTask`），headless service 在其中
    `invokeStartTask` → `HeadlessJsTaskContext.startTask(config)`，最终通过
    `AppRegistry.startHeadlessTask(taskId, taskKey, data)` 进入 JS
-   （`jstasks/HeadlessJsTaskContext.kt:62-101`，`modules/appregistry/AppRegistry.kt:20`）。
+   （`jstasks/HeadlessJsTaskContext.kt` 的 `startTask`，`modules/appregistry/AppRegistry.kt` 的 `startHeadlessTask`）。
    JS 侧由 `AppRegistry.registerHeadlessTask(taskKey, provider)` 注册的 provider 执行
-   （`node_modules/react-native/Libraries/ReactNative/AppRegistryImpl.js:263-297`），
+   （`node_modules/react-native/Libraries/ReactNative/AppRegistryImpl.js` 的 `registerCancellableHeadlessTask`），
    Promise 完成后经 `HeadlessJsTaskSupport` turbo module `notifyTaskFinished` 回到 native
-   （`AppRegistryImpl.js:299-338`；该 module 在新架构 core 包中注册：
-   `runtime/CoreReactPackage.kt:42,62`）。
+   （`AppRegistryImpl.js` 的 `startHeadlessTask`；该 module 在新架构 core 包中注册：
+   `runtime/CoreReactPackage.kt` 在 `@ReactModuleList` 和 `getModule` 中引用 `HeadlessJsTaskSupportModule`）。
 6. **前台互斥检查不会拦截**：`HeadlessJsTaskContext.startTask` 只在
    `lifecycleState == RESUMED && !isAllowedInForeground` 时抛错
-   （`HeadlessJsTaskContext.kt:78`）；headless 下 lifecycle 是 `BEFORE_CREATE`，不拦截。
+   （`HeadlessJsTaskContext.kt` 中 `startTask` 的 `check`）；headless 下 lifecycle 是 `BEFORE_CREATE`，不拦截。
 
 ### 2.2 超时语义：本地源码与"常见说法"不符
 
 社区常说的 "30s / 10min 超时" 在 RN 0.89 源码中**不存在**。唯一的超时机制是
-`HeadlessJsTaskConfig.timeout`（默认 0 = 无超时，`jstasks/HeadlessJsTaskConfig.kt:18-34`），
+`HeadlessJsTaskConfig.timeout`（默认 0 = 无超时，`jstasks/HeadlessJsTaskConfig.kt`），
 由 `HeadlessJsTaskContext.scheduleTaskTimeout` 在 UI 线程上调度 `finishTask`
-（`HeadlessJsTaskContext.kt:95-96, 169-172`）。也就是说：超时时长完全由我们自定义的
+（`HeadlessJsTaskContext.kt` 的 `startTask` → `scheduleTaskTimeout`）。也就是说：超时时长完全由我们自定义的
 `HeadlessJsTaskService` 子类在构造 config 时决定。提炼一轮（模型换载 + 一次 384-token 生成
 + 最多 3 次 80-token）在低端 ART 上可达数十秒到分钟级，config 应给足（如 10 分钟），且
-`timeout` 到点只是 `finishTask`（移除任务并停 service，`HeadlessJsTaskService.kt:100-105`
+`timeout` 到点只是 `finishTask`（移除任务并停 service，`HeadlessJsTaskService.kt` 的 `onHeadlessJsTaskFinish`
 在 `activeTasks` 清空后 `stopSelf()`），并不等于"任务被强制安全中止"——JS 侧不再收到通知，
 所以**必须在 JS 任务里自己做墙钟预算**，超时只作为兜底。
 
-另外 `onStartCommand` 返回 `START_REDELIVER_INTENT`（`HeadlessJsTaskService.kt:41-48`）：
+另外 `onStartCommand` 返回 `START_REDELIVER_INTENT`（`HeadlessJsTaskService.kt`）：
 service 被系统杀死后 intent 会重投，配合 `HeadlessJsTaskContext` 的 retry 机制
-（`notifyTaskRetry`，`modules/core/HeadlessJsTaskSupportModule.kt:26-41`）语义是"尽力重跑"，
+（`notifyTaskRetry`，`modules/core/HeadlessJsTaskSupportModule.kt`）语义是"尽力重跑"，
 对提炼幂等（消息未标记 extracted 就会重试）是友好的。
 
 ### 2.3 电池 / Doze
@@ -105,17 +105,17 @@ service 被系统杀死后 intent 会重投，配合 `HeadlessJsTaskContext` 的
   work-runtime 源码证实）。这是采用该路线的固有代价：触发时机不可控。
 - Android 12+ 前台服务限制不适用于本路线：worker 与 headless service 均非 FGS。
 - 电量门控不必新写：JS 侧现有 `MnemoDevice.getPowerState`
-  （`android/app/src/main/java/com/mnemopocket/MnemoDeviceModule.kt:58-77`，静态
+  （`android/app/src/main/java/com/mnemopocket/MnemoDeviceModule.kt` 的 `getPowerState`，静态
   `ACTION_BATTERY_CHANGED` sticky 广播读取）+ `ResourceMutex.canRunBackground`
-  （`resourceMutex.ts:136-140`）在 headless JS 里同样可用——但注意 headless 进程里
+  （`src/core/runtime/resourceMutex.ts`）在 headless JS 里同样可用——但注意 headless 进程里
   `ResourceMutex` 是全新实例，phase 为 `active`，**必须先把 phase 置为 background**
   （或为 headless 任务绕过 grace 语义）才能通过 `canRunBackground`，见 §6 安全边界。
 
 ### 2.4 debug 构建的 bundle 陷阱
 
 debug 构建（`debuggableVariants` 默认含 `debug`）不打 JS bundle，`reactHost` 在
-`useDevSupport && allowPackagerServerAccess` 时先探测 Metro（`ReactHostImpl.kt:1131-1160`）：
-Metro 在跑则从服务器拉 bundle，否则回落到 asset loader（`defaults/DefaultReactHost.kt:84-87`
+`useDevSupport && allowPackagerServerAccess` 时先探测 Metro（`ReactHostImpl.kt` 的 `jsBundleLoader`）：
+Metro 在跑则从服务器拉 bundle，否则回落到 asset loader（`defaults/DefaultReactHost.kt` 中 `JSBundleLoader.createAssetLoader`
 构造的 `assets://index.android.bundle`）。debug APK 没有这个 asset → headless 起不来 JS。
 **这只影响开发构建**：release APK 内置 bundle，路径成立。真机验证必须用 release 构建或
 `debugOptimized` 以上变体。
@@ -144,9 +144,9 @@ Expo 的 background-task API 依赖 expo 运行时与 `expo-task-manager` 注册
 
 - **回前台补跑**：App 回前台时若 `listUnextracted` 非空且引擎空闲，在用户无感的间隙
   （或提示后）补一轮 drain。现状下 `runDreamNow` 已有手动入口
-  （`AppContext.tsx:627-633`，`ChatScreen.tsx:189`），只差"检测到 backlog 时自动建议/执行"。
+  （`src/ui/context/AppContext.tsx` 定义 `runDreamNow`，`src/ui/screens/ChatScreen.tsx` 的 `triggerDream` 调用它），只差"检测到 backlog 时自动建议/执行"。
 - **充电时放宽（已实现）**：`canRunBackground` 的 `charging` 短路
-  （`resourceMutex.ts:139`）不变；`AutoDreamScheduler` 另加三个**只影响延迟**的参数，
+  （`src/core/runtime/resourceMutex.ts` 的 `power.charging`）不变；`AutoDreamScheduler` 另加三个**只影响延迟**的参数，
   插电时退避更快、有进展的会话可持续轮转：
   - `chargingMaxRetryMs`（默认 60s）：充电时跳过 tick 的重试上限。跳过路径先在充电态把
     `retryDelayMs` 重置回 `minRetryMs`（插电前可能已爬到 300s 顶格），此后充电档恒定 60s
@@ -211,7 +211,7 @@ Expo 的 background-task API 依赖 expo 运行时与 `expo-task-manager` 注册
 ### CI 上应观察什么（android.yml / `:app:assembleDebug`）
 
 - `androidx.work:work-runtime-ktx:2.9.1` 是否成功解析（google maven 仓库已由 RN gradle
-  plugin 配置，`@react-native/gradle-plugin/.../DependencyUtils.kt:48,96-123`）。
+  plugin 配置，`@react-native/gradle-plugin/.../DependencyUtils.kt` 的 `configureRepositories` → `repositories.google`）。
 - manifest merger 是否报 provider 冲突（work-runtime 依赖 androidx.startup 注入
   InitializationProvider——本机无法验证合并结果，若 CI 报冲突需改为 `Configuration.Provider`
   手动初始化并移除 provider）。
