@@ -116,4 +116,36 @@ describe('ChatOrchestrator & BackgroundDreamer end-to-end', () => {
     const recalled = await episodic.recall(DEFAULT_PERSONA_ID, '周一下午重要面试');
     expect(recalled[0]?.text).toContain('重要面试');
   });
+
+  it('queues an already extracted reply for the next dream after an edit', async () => {
+    const { orchestrator, messages } = await setup();
+    const reply = await messages.append(DEFAULT_PERSONA_ID, 'assistant', '原内容');
+    await messages.markExtracted([reply.id]);
+    expect((await messages.get(reply.id))?.extracted).toBe(true);
+    expect(await messages.listUnextracted(DEFAULT_PERSONA_ID)).toEqual([]);
+
+    await expect(orchestrator.editReply(reply.id, '  新内容  ')).resolves.toBeUndefined();
+    expect(await messages.listUnextracted(DEFAULT_PERSONA_ID)).toEqual([
+      { ...reply, content: '新内容' },
+    ]);
+  });
+
+  it('rejects a blank edit without changing the reply or its extraction state', async () => {
+    const { orchestrator, messages } = await setup();
+    const reply = await messages.append(DEFAULT_PERSONA_ID, 'assistant', '原内容');
+    await messages.markExtracted([reply.id]);
+
+    await expect(orchestrator.editReply(reply.id, '   ')).rejects.toThrow('回复内容不能为空');
+    expect(await messages.get(reply.id)).toEqual({ ...reply, extracted: true });
+  });
+
+  it('rejects edits to a missing reply without changing the conversation', async () => {
+    const { orchestrator, messages } = await setup();
+    const reply = await messages.append(DEFAULT_PERSONA_ID, 'assistant', '原内容');
+
+    await expect(orchestrator.editReply('no-such-id', 'x')).rejects.toThrow(
+      '这条消息已经不在了，修改未保存',
+    );
+    expect(await messages.recent(DEFAULT_PERSONA_ID)).toEqual([reply]);
+  });
 });

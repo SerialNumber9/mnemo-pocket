@@ -230,11 +230,14 @@ export function ChatScreen() {
   };
 
   const saveEdit = async () => {
-    if (editing && orchestrator) {
+    if (!editing || !orchestrator) return;
+    try {
       await orchestrator.editReply(editing.id, editDraft);
       await refreshState();
+      setEditing(null);
+    } catch (e) {
+      Alert.alert('保存失败', e instanceof Error ? e.message : String(e));
     }
-    setEditing(null);
   };
 
   const triggerDream = async () => {

@@ -134,10 +134,6 @@ export class MessageStore {
     );
   }
 
-  async updateContent(id: string, content: string): Promise<void> {
-    await this.db.execute('UPDATE messages SET content = ? WHERE id = ?', [content, id]);
-  }
-
   async remove(id: string): Promise<void> {
     await this.db.execute('DELETE FROM messages WHERE id = ?', [id]);
   }
