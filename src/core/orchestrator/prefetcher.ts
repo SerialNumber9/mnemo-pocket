@@ -18,12 +18,15 @@ export class Prefetcher<T> {
       this.timer = null;
       const id = ++this.seq;
       const result = this.fetcher(q);
+      // An unsent or replaced prefetch may never be awaited. Observe failures
+      // now, but keep the original promise so resolve() still rejects on send.
+      result.catch(() => undefined);
       if (id === this.seq) this.cache = { query: q, result };
     }, this.delayMs);
   }
 
   /** On send: reuse the prefetched result if the text is unchanged, else fetch now. */
-  async resolve(text: string): Promise<T> {
+  resolve(text: string): Promise<T> {
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
