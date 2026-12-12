@@ -145,8 +145,26 @@ Expo 的 background-task API 依赖 expo 运行时与 `expo-task-manager` 注册
 - **回前台补跑**：App 回前台时若 `listUnextracted` 非空且引擎空闲，在用户无感的间隙
   （或提示后）补一轮 drain。现状下 `runDreamNow` 已有手动入口
   （`AppContext.tsx:627-633`，`ChatScreen.tsx:189`），只差"检测到 backlog 时自动建议/执行"。
-- **充电时放宽**：`canRunBackground` 已有 `charging` 短路（`resourceMutex.ts:139`），
-  插电时 grace/退避策略可以更激进（如退避上限从 300s 降到 60s）。
+- **充电时放宽（已实现）**：`canRunBackground` 的 `charging` 短路
+  （`resourceMutex.ts:139`）不变；`AutoDreamScheduler` 另加三个**只影响延迟**的参数，
+  插电时退避更快、有进展的会话可持续轮转：
+  - `chargingMaxRetryMs`（默认 60s）：充电时跳过 tick 的重试上限。跳过路径先在充电态把
+    `retryDelayMs` 重置回 `minRetryMs`（插电前可能已爬到 300s 顶格），此后充电档恒定 60s
+    重试（本次延迟 60s、下一档 `min(60s×2, 60s)` 仍是 60s），不会出现 120s。
+  - `chargingMinIntervalMs`（默认 30s）：充电且本轮有进展时，完成轮次之间的间隔。每轮
+    `dreamer.run` 本身受 30 条消息上限约束，30s 间隔不会让引擎变成常驻负载；每轮仍重新过
+    `canRunBackground`，中途拔电且电量 ≤0.3 会在下一轮被拦下并回落到不充电档。
+  - `maxChargingCycles`（默认 60 轮）：充电且有进展时的轮次上限，**有意有界**，防止
+    dreamer 出错时整夜空转；到顶后停，下次新的 background 会话或 `reset()` 重新获得预算
+    （与 `maxCycles` 同一语义）。
+  - **生效时机**：充电不产生 AppState 事件，因此插电不会缩短已排定的 timer，也不会立即触发
+    一轮；充电态只在"下一次计算延迟"时生效。已排定的 timer 原样到期（与 `reset()` 不取消
+    timer 同一条）。不充电时 `minRetryMs` / `maxRetryMs` / `minIntervalMs` / `maxCycles`
+    的默认值与行为逐字节不变。
+  - **停摆修复**：此前 `afterTick` 在 `cycleCount >= maxCycles`（默认 5）后不再排任何 tick，
+    而 `cycleCount` 只在新 background 会话或 `reset()` 时归零——充电过夜跑满 5 轮后即使仍有
+    大量积压也永远不动。充电档用更大的 `maxChargingCycles` 承接有进展的会话，同时保留有界
+    兜底。
 
 ### 权衡表
 
