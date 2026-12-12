@@ -67,12 +67,21 @@ function errorMessage(e: unknown): string {
 }
 
 function summaryText(s: ImportSummary): string {
-  return (
+  const summary =
     `导入完成：事实 新增 ${s.factsAdded} / 跳过 ${s.factsSkipped}，` +
     `情景 新增 ${s.episodicAdded} / 跳过 ${s.episodicSkipped}，` +
     `触发器 新增 ${s.triggersAdded} / 跳过 ${s.triggersSkipped}，` +
-    `人设 新增 ${s.personasAdded} / 跳过 ${s.personasSkipped}`
-  );
+    `人设 新增 ${s.personasAdded} / 跳过 ${s.personasSkipped}`;
+
+  const dropped: string[] = [];
+  if (s.supersededLinksDropped > 0) {
+    dropped.push(`${s.supersededLinksDropped} 条事实取代关系`);
+  }
+  if (s.triggerSourceLinksDropped > 0) {
+    dropped.push(`${s.triggerSourceLinksDropped} 条触发器对来源事实的引用`);
+  }
+  if (dropped.length === 0) return summary;
+  return `${summary}。\n归档中缺少对应记录，未能恢复 ${dropped.join('、')}。`;
 }
 
 export function MemoryInspectorScreen({ deps }: { deps?: Partial<MemoryArchiveDeps> } = {}) {
