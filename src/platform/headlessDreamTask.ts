@@ -12,8 +12,10 @@
  * branch), which would leave the wake lock and the service alive forever.
  */
 import { runHeadlessDream, type HeadlessDreamResult } from '../core/extraction/headlessDream';
+import type { TierProfile } from '../core/device/tiers';
 import type { PowerState } from '../core/runtime/resourceMutex';
 import { beginHeadlessRuntime, getAppDreamRuntime } from './dreamRuntime';
+import type { EngineBindingOptions, EngineModelPaths } from './engineBinding';
 
 /**
  * JS-side kill switch. Must be flipped together with `DreamScheduler.ENABLED`
@@ -23,6 +25,55 @@ export const HEADLESS_DREAM_ENABLED = false;
 
 /** Database the read-only backlog probe opens; the same file AppProvider owns. */
 const MEMORY_DB_NAME = 'memory_core.db';
+
+/** Fields of the device snapshot the binding needs; kept minimal for tests. */
+export interface HeadlessBindingDevice {
+  gpuAccel: boolean;
+}
+
+/**
+ * The one GGUF file a headless cycle loads: the background model, falling back
+ * to the foreground one (Tier 1 shares a single file; and if only the
+ * foreground file is installed, that is the only model there is).
+ *
+ * Single source of truth for both the model gate (`hasModel`) and the binding
+ * below. Keeping the rule in one place is deliberate: when it lived in two,
+ * the gate opened on the background file while the engine loaded the
+ * foreground one on Tier 2/3.
+ */
+export function headlessModelFile(paths: EngineModelPaths): string | null {
+  return paths.background ?? paths.foreground;
+}
+
+/**
+ * Builds the engine binding for the headless cycle.
+ *
+ * `bindEngineModels` picks the file to load from its **2nd argument**
+ * (`paths.foreground ?? paths.background`), not from the 4th. Headless has no
+ * foreground model, so the binding passed as that 2nd argument must point
+ * `foreground` at `headlessModelFile(paths)` — otherwise a Tier 2/3 device
+ * with both files installed would load the heavier foreground GGUF. Passing
+ * the same object as the 4th argument keeps `opts` in sync with what is
+ * actually loaded.
+ *
+ * Pure and native-free so the selection rule is unit-testable.
+ */
+export function headlessBinding(
+  paths: EngineModelPaths,
+  device: HeadlessBindingDevice,
+  tier: TierProfile,
+): EngineBindingOptions {
+  const file = headlessModelFile(paths);
+  if (!file) throw new Error('no headless model file resolved');
+  return {
+    ...paths,
+    foreground: file,
+    background: file,
+    gpu: device.gpuAccel,
+    tier,
+    deviceTier: tier.tier,
+  };
+}
 
 /**
  * Read-only backlog probe: does any unextracted message exist for the default
@@ -104,10 +155,9 @@ async function runCycleFromScratch(power: PowerState) {
 
   const installed = await nativeDownloadBridge.listModels();
   const paths = resolveEnginePaths(installed.map(m => m.fileName), tier);
-  // Headless only ever needs the background GGUF; on Tier 1 it is the shared
-  // foreground file. The model gate upstream already rejected a null pair.
-  const file = paths.background ?? paths.foreground;
-  if (!file) throw new Error('no background model file resolved');
+  // Headless only ever loads the background GGUF; throws when neither path
+  // exists (the model gate upstream already rejected that case).
+  const binding = headlessBinding(paths, device, tier);
 
   const engine = new LlamaEngine();
   const embedder = await loadEmbedderIfPresent(
@@ -139,16 +189,10 @@ async function runCycleFromScratch(power: PowerState) {
     const mutex = new ResourceMutex();
     mutex.setPhase('background');
 
-    await bindEngineModels(engine, paths, modelsDir, {
-      ...paths,
-      // bindEngineModels reads paths.foreground ?? paths.background; here there
-      // is no foreground model, so the real background model is `file` itself.
-      foreground: file,
-      background: file,
-      gpu: device.gpuAccel,
-      tier,
-      deviceTier: tier.tier,
-    });
+    // The same object is both the path source (2nd arg — this is what selects
+    // the loaded file) and the load options (4th arg). Passing the original
+    // `paths` as the 2nd arg would load the foreground GGUF on Tier 2/3.
+    await bindEngineModels(engine, binding, modelsDir, binding);
 
     const dreamer = new BackgroundDreamer({
       db,
@@ -164,7 +208,15 @@ async function runCycleFromScratch(power: PowerState) {
     // battery gate was already applied in the decision layer.
     return await dreamer.run(DEFAULT_PERSONA_ID, power, { force: true });
   } finally {
-    engine.unload().catch(() => undefined);
+    // Awaited before returning: the caller's own `finally` releases the
+    // headless gate, and App init waits on that gate before loading its own
+    // engine. Releasing it while the native context is still being freed would
+    // allow two models in RAM on the very device tier this exists to protect.
+    try {
+      await engine.unload();
+    } catch {
+      // Ignore: the cycle's own result (or error) already stands.
+    }
     if (embedder) await disposeEmbedder(embedder);
   }
 }
@@ -190,7 +242,8 @@ export async function runHeadlessDreamTask(): Promise<void> {
         const device = await getAndroidDeviceInfo();
         const installed = await nativeDownloadBridge.listModels();
         const paths = resolveEnginePaths(installed.map(m => m.fileName), profileDevice(device));
-        return (paths.background ?? paths.foreground) !== null;
+        // Same rule the cycle binds with — never re-implement it inline.
+        return headlessModelFile(paths) !== null;
       },
       readPower: readPowerFailClosed,
       runCycle: runCycleFromScratch,
