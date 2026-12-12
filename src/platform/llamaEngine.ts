@@ -72,7 +72,8 @@ export class LlamaEngine implements InferenceEngine {
     await this.ctx?.stopCompletion();
   }
 
-  saveSession(path: string, tokenCount?: number): Promise<number> {
+  // Keep async so synchronous throws from need() reach the caller's .catch().
+  async saveSession(path: string, tokenCount?: number): Promise<number> {
     return this.need().saveSession(path, tokenCount ? { tokenSize: tokenCount } : undefined);
   }
 
