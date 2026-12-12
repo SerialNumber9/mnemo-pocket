@@ -24,6 +24,9 @@ function readableSendError(e: unknown): string {
   if (message.includes('not loaded')) {
     return '模型尚未加载，请先在「模型」页启用本地模型。';
   }
+  if (message.includes('Already generating a reply')) {
+    return '正在生成回复，请稍候。';
+  }
   return message || '发送失败，请重试。';
 }
 
@@ -46,6 +49,13 @@ export function ChatScreen() {
   const [editDraft, setEditDraft] = useState('');
   const [failure, setFailure] = useState<SendFailure | null>(null);
   const [activeTrigger, setActiveTrigger] = useState<ProactiveTrigger | null>(null);
+  // Mirrors `busy` for callbacks captured before the state update lands (the
+  // long-press menu can open while sending, then fire regenerate later).
+  const busyRef = useRef(false);
+  const markBusy = (next: boolean) => {
+    busyRef.current = next;
+    setBusy(next);
+  };
 
   // TriggerStore has no internal cache and reads/writes only the shared DB, so
   // constructing one over FactStore's read-only driver is safe. AppContext does
@@ -98,10 +108,10 @@ export function ChatScreen() {
 
   const send = async (raw?: string) => {
     const text = (raw ?? input).trim();
-    if (!text || busy || !orchestrator) return;
+    if (!text || busy || busyRef.current || !orchestrator) return;
     setFailure(null);
     setInput('');
-    setBusy(true);
+    markBusy(true);
     setStreaming('');
     try {
       await orchestrator.send(text, { onToken: partial => setStreaming(partial) });
@@ -117,7 +127,7 @@ export function ChatScreen() {
       setFailure({ message: readableSendError(e), retryText: text });
     } finally {
       setStreaming(null);
-      setBusy(false);
+      markBusy(false);
     }
   };
 
@@ -146,8 +156,11 @@ export function ChatScreen() {
         {
           text: '重新生成',
           onPress: async () => {
+            // The menu can be opened while a send is still streaming, so check
+            // both the rendered state and the synchronous ref before starting.
+            if (busy || busyRef.current) return;
             setFailure(null);
-            setBusy(true);
+            markBusy(true);
             setStreaming('');
             try {
               await orchestrator.regenerate(m.id, { onToken: p => setStreaming(p) });
@@ -160,7 +173,7 @@ export function ChatScreen() {
               }
             } finally {
               setStreaming(null);
-              setBusy(false);
+              markBusy(false);
             }
           },
         },

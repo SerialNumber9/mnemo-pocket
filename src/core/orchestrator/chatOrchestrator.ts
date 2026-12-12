@@ -47,6 +47,20 @@ export const DEFAULT_SWAP_WAIT_CAP_MS = 15000;
 /** Thrown when chat cannot take the engine in time; the UI retries shortly. */
 const BACKGROUND_BUSY_ERROR = 'Background extraction is active; retry shortly';
 
+/**
+ * Thrown when send/regenerate is entered while another generation is still in
+ * flight (a stale long-press menu, a double tap). Readable on purpose: the UI
+ * surfaces the message verbatim.
+ */
+const ALREADY_GENERATING_ERROR = 'Already generating a reply';
+
+/**
+ * Context window for chat history, in messages inclusive of the pending user
+ * turn — the same 20-row window `recent()` used before history became
+ * boundary-based.
+ */
+const HISTORY_WINDOW = 20;
+
 function defaultTimeOfDay(now = new Date()): string {
   const h = now.getHours();
   if (h < 6) return '凌晨';
@@ -73,6 +87,13 @@ export class ChatOrchestrator {
    * apart from a genuine inference error (which propagates to the UI).
    */
   private stopRequested = false;
+  /**
+   * Single-flight guard shared by send and regenerate. Set for the whole
+   * operation (including the wait for the foreground model) so a stale
+   * long-press menu or a double tap cannot start a second generation that
+   * would race on the same turn. `stop()` still interrupts the in-flight one.
+   */
+  private generating = false;
 
   constructor(
     private deps: {
@@ -174,43 +195,76 @@ export class ChatOrchestrator {
   async send(text: string, opts: SendOptions = {}): Promise<SendResult> {
     const clean = text.trim();
     if (!clean) throw new Error('Empty message');
+    if (this.generating) throw new Error(ALREADY_GENERATING_ERROR);
+    this.generating = true;
     this.stopRequested = false;
-    await this.acquireForeground(opts.waitForBackgroundMs ?? DEFAULT_FOREGROUND_WAIT_MS);
-    if (this.stopRequested) {
-      // Stopped while still waiting for the model: nothing was written.
-      this.deps.mutex.releaseForeground();
-      throw new SendStoppedError();
-    }
-
-    const userMsg = await this.deps.messages.append(this.deps.personaId, 'user', clean);
     try {
-      return await this.generateReply(userMsg, opts);
-    } catch (e) {
-      // Stopping is not a failure: keep the user's turn so history reflects
-      // what was actually said, and let the UI suppress the error.
-      if (e instanceof SendStoppedError) throw e;
-      // A failed send must not leave a half turn in history: drop the user
-      // message just appended so a retry re-sends the same text and ends with
-      // exactly one user turn, not two.
-      await this.deps.messages.remove(userMsg.id).catch(() => undefined);
-      throw e;
+      await this.acquireForeground(opts.waitForBackgroundMs ?? DEFAULT_FOREGROUND_WAIT_MS);
+      if (this.stopRequested) {
+        // Stopped while still waiting for the model: nothing was written.
+        this.deps.mutex.releaseForeground();
+        throw new SendStoppedError();
+      }
+
+      const userMsg = await this.deps.messages.append(this.deps.personaId, 'user', clean);
+      try {
+        return await this.generateReply(userMsg, opts);
+      } catch (e) {
+        // Stopping is not a failure: keep the user's turn so history reflects
+        // what was actually said, and let the UI suppress the error.
+        if (e instanceof SendStoppedError) throw e;
+        // A failed send must not leave a half turn in history: drop the user
+        // message just appended so a retry re-sends the same text and ends with
+        // exactly one user turn, not two.
+        await this.deps.messages.remove(userMsg.id).catch(() => undefined);
+        throw e;
+      } finally {
+        this.deps.mutex.releaseForeground();
+      }
     } finally {
-      this.deps.mutex.releaseForeground();
+      this.generating = false;
     }
   }
 
-  /** Regenerates the assistant reply for the latest user message. */
+  /**
+   * Regenerates the assistant reply for the latest user message.
+   *
+   * The old reply is never deleted up front: it stays in the database until the
+   * new text has been produced, then its content is replaced in place (same id
+   * and created_at). Any failure — inference error, stop before the first
+   * token, no user turn — leaves the original reply untouched.
+   */
   async regenerate(assistantMsgId: string, opts: SendOptions = {}): Promise<SendResult> {
+    if (this.generating) throw new Error(ALREADY_GENERATING_ERROR);
+    this.generating = true;
     this.stopRequested = false;
-    await this.acquireForeground(opts.waitForBackgroundMs ?? DEFAULT_FOREGROUND_WAIT_MS);
     try {
-      await this.deps.messages.remove(assistantMsgId);
-      const recent = await this.deps.messages.recent(this.deps.personaId, 20);
-      const lastUser = [...recent].reverse().find(m => m.role === 'user');
-      if (!lastUser) throw new Error('No user message to regenerate from');
-      return await this.generateReply(lastUser, opts);
+      await this.acquireForeground(opts.waitForBackgroundMs ?? DEFAULT_FOREGROUND_WAIT_MS);
+      try {
+        const target = await this.deps.messages.get(assistantMsgId);
+        if (!target || target.role !== 'assistant') {
+          throw new Error('Message to regenerate not found');
+        }
+        // Locate the user turn this reply answered by its position in the DB,
+        // not by a fixed recent() window: the UI can long-press any of the last
+        // 50 bubbles, so the pair may sit well outside the newest 20 rows.
+        const lastUser = await this.deps.messages.lastUserBefore(
+          this.deps.personaId,
+          target.createdAt,
+          target.id,
+        );
+        if (!lastUser) throw new Error('No user message to regenerate from');
+        // Bound history at the old reply: it ends with the user turn being
+        // answered, and neither the old reply nor anything newer is included.
+        return await this.generateReply(lastUser, opts, target, {
+          createdAt: target.createdAt,
+          id: target.id,
+        });
+      } finally {
+        this.deps.mutex.releaseForeground();
+      }
     } finally {
-      this.deps.mutex.releaseForeground();
+      this.generating = false;
     }
   }
 
@@ -239,15 +293,33 @@ export class ChatOrchestrator {
     this.prefetcher.dispose();
   }
 
-  private async generateReply(userMsg: Message, opts: SendOptions): Promise<SendResult> {
+  private async generateReply(
+    userMsg: Message,
+    opts: SendOptions,
+    /** When set, the generated text replaces this reply in place instead of appending. */
+    replacing?: Message,
+    /**
+     * Exclusive upper bound for history. Defaults to the pending user message's
+     * own key (send: everything before it). Regenerate passes the replaced
+     * reply's key so the history ends at the user turn it answered while the
+     * old reply and anything newer are left out.
+     */
+    historyBefore?: { createdAt: number; id: string },
+  ): Promise<SendResult> {
     const { personaId, personas, messages, facts, engine, nCtx } = this.deps;
     const persona = (await personas.get(personaId)) ?? (await personas.ensureDefault());
+    const boundary = historyBefore ?? { createdAt: userMsg.createdAt, id: userMsg.id };
+    // Same 20-message context window as before. A send no longer counts the
+    // pending user row toward it (it is excluded by the boundary), so ask for
+    // 19 rows; a regenerate's window runs to the old reply and already contains
+    // the user turn, so the full 20 would be the same 19 history rows.
+    const historyLimit = historyBefore ? HISTORY_WINDOW : HISTORY_WINDOW - 1;
 
     // 1. Resolve prefetched capsules & valid core profile in parallel
-    const [recalled, validFacts, recent] = await Promise.all([
+    const [recalled, validFacts, historyRows] = await Promise.all([
       this.prefetcher.resolve(userMsg.content),
       facts.listValid(personaId),
-      messages.recent(personaId, 20),
+      messages.before(personaId, boundary.createdAt, historyLimit, boundary.id),
     ]);
 
     const nameFact = validFacts.find(f => f.entity === 'user' && f.attribute === 'name');
@@ -255,8 +327,10 @@ export class ChatOrchestrator {
       .filter(f => f !== nameFact)
       .map(f => `${f.entity}.${f.attribute}: ${f.value}${f.causalContext ? ` (${f.causalContext})` : ''}`);
 
-    // Exclude the pending user message from history
-    const history = recent
+    // History is everything strictly before the boundary. On regenerate the
+    // boundary is the old reply, so the target user turn is the last row here;
+    // it is passed as the pending user message instead, never twice.
+    const history = historyRows
       .filter(m => m.id !== userMsg.id)
       .map(m => ({ role: m.role, content: m.content }));
 
@@ -304,7 +378,14 @@ export class ChatOrchestrator {
       // The user pressed stop and the engine rejected instead of returning the
       // partial text. Keep what streamed; the user's turn stays in history.
       if (!this.stopRequested) throw e;
+      if (replacing) {
+        // Regenerating: a stop discards everything generated, including tokens
+        // that already streamed (the UI clears its preview). The old reply was
+        // never touched, so the turn is unchanged.
+        throw new SendStoppedError();
+      }
       if (!acc.trim()) {
+        // Nothing streamed: drop the empty turn instead of persisting it.
         await messages.remove(userMsg.id).catch(() => undefined);
         throw new SendStoppedError();
       }
@@ -332,12 +413,22 @@ export class ChatOrchestrator {
     }
 
     const replyText = (res.text || acc).trim();
+    if (this.stopRequested && replacing) {
+      // Regenerating: any stop discards the new text, even a completed one, so
+      // the old reply stays exactly as it was.
+      throw new SendStoppedError();
+    }
     if (!replyText && this.stopRequested) {
       // Stopped before the first token: nothing to keep, so drop the turn too.
       await messages.remove(userMsg.id).catch(() => undefined);
       throw new SendStoppedError();
     }
-    const assistantMsg = await messages.append(personaId, 'assistant', replyText);
+    if (!replyText && replacing) {
+      // Empty completion without a stop is anomalous. Never overwrite a good
+      // reply with nothing; fail instead so the old reply stays.
+      throw new Error('Model returned an empty reply');
+    }
+    const assistantMsg = await this.persistReply(replyText, replacing);
     return {
       userMessage: userMsg,
       assistantMessage: assistantMsg,
@@ -346,5 +437,23 @@ export class ChatOrchestrator {
       decodeTps: res.decodeTps,
       ...(this.stopRequested ? { stopped: true } : {}),
     };
+  }
+
+  /**
+   * Writes the new assistant text. Appends a fresh row for a send; for a
+   * regenerate it replaces the old row's content in place so the reply keeps
+   * its id and created_at (and the turn never has two assistant messages). The
+   * old row is only touched after the new text exists, so a failure at any
+   * earlier step leaves it intact.
+   */
+  private async persistReply(text: string, replacing?: Message): Promise<Message> {
+    const { personaId, messages } = this.deps;
+    if (!replacing) return messages.append(personaId, 'assistant', text);
+    const updated = await messages.replaceContent(replacing.id, text);
+    if (updated) return updated;
+    // The target row vanished while generating (not possible through the UI,
+    // which guards against concurrent actions). Fall back to a fresh row rather
+    // than failing the user's regeneration.
+    return messages.append(personaId, 'assistant', text);
   }
 }
