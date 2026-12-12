@@ -315,6 +315,23 @@ describe('ModelDownloadCoordinator cancellation and resume', () => {
     coord.dispose();
   });
 
+  it('does not restore a deleted model or refresh when its download resolves late', async () => {
+    const bridge = new ControlledBridge();
+    const pending = bridge.queuePending();
+    const coord = setup(bridge);
+
+    const running = coord.start(model);
+    await coord.delete(model);
+    const listCallsAfterDelete = bridge.listModels.mock.calls.length;
+    expect(coord.statesById[model.id]).toBeUndefined();
+
+    pending.resolve(doneEvent(bridge.downloads[0]));
+    await running;
+    expect(coord.statesById[model.id]).toBeUndefined();
+    expect(bridge.listModels).toHaveBeenCalledTimes(listCallsAfterDelete);
+    coord.dispose();
+  });
+
   it('cancels immediately and forwards the id when the native promise resolves', async () => {
     const bridge = new ControlledBridge();
     const pending = bridge.queuePending();
