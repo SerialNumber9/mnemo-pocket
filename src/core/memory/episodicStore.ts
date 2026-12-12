@@ -216,7 +216,7 @@ export class EpisodicStore {
     }
   }
 
-  async add(personaId: string, m: EpisodicInput): Promise<string> {
+  async add(personaId: string, m: EpisodicInput, db: SqlDriver = this.db): Promise<string> {
     if (this.vecTableEnabled && this.embedFn && !this.sourceChecked) await this.initVectorIndex();
     const id = newId();
     let embedding: Float32Array | null = null;
@@ -229,7 +229,7 @@ export class EpisodicStore {
         this.log('EpisodicStore: embedding failed; storing without a vector', e);
       }
     }
-    await this.db.transaction(async tx => {
+    await db.transaction(async tx => {
       await tx.execute(
         `INSERT INTO episodic_memories (id, persona_id, capsule_text, raw_snippet, importance, decay_half_life_days, occurred_at)
          VALUES (?,?,?,?,?,?,?)`,

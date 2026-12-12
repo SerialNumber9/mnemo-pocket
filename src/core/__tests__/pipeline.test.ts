@@ -10,8 +10,7 @@ import { ChatOrchestrator } from '../orchestrator/chatOrchestrator';
 import { ResourceMutex } from '../runtime/resourceMutex';
 import { createNodeDriver } from './helpers/nodeDriver';
 
-async function setup() {
-  const db = createNodeDriver();
+async function setup(db = createNodeDriver()) {
   await migrate(db, { vec: false });
   const personas = new PersonaStore(db);
   await personas.ensureDefault();
@@ -45,6 +44,7 @@ async function setup() {
   });
   return {
     db,
+    engine,
     personas,
     messages,
     facts,
@@ -57,6 +57,41 @@ async function setup() {
       t = v;
     },
   };
+}
+
+async function setupDreamBatch() {
+  const { db, engine, messages, facts, triggers, personas, dreamer } = await setup();
+  await messages.append(DEFAULT_PERSONA_ID, 'user', '我住在上海，喜欢乌龙茶，明天有面试');
+  await messages.append(DEFAULT_PERSONA_ID, 'assistant', '祝你面试顺利！');
+  const extraction = JSON.stringify({
+    mood_delta: { intimacy: 1, trust: 1, valence: 0.1, unresolved_thought: '记得问面试结果' },
+    facts: [
+      { entity: 'user', attribute: 'city', value: '上海', confidence: 0.9 },
+      { entity: 'user', attribute: 'drink', value: '乌龙茶', confidence: 0.9 },
+    ],
+    episodic_capsule: '聊了明天的面试',
+    importance: 0.7,
+    half_life_days: 45,
+    open_loop: { has_future_event: true, event_summary: '面试', suggested_trigger_offset_hours: 24 },
+  });
+  jest.spyOn(engine, 'complete').mockImplementation(async ({ jsonSchema }) => ({
+    text: jsonSchema ? extraction : '面试怎么样？',
+    promptTokens: 1,
+    predictedTokens: 1,
+    prefillTps: 1,
+    decodeTps: 1,
+  }));
+
+  const run = () => dreamer.run(DEFAULT_PERSONA_ID, { charging: true, batteryLevel: 1 }, { force: true });
+  const snapshot = async () => ({
+    persona: await personas.get(DEFAULT_PERSONA_ID),
+    facts: (await db.execute('SELECT * FROM fact_nodes ORDER BY attribute')).rows,
+    episodes: (await db.execute('SELECT * FROM episodic_memories')).rows,
+    fts: (await db.execute('SELECT * FROM episodic_fts')).rows,
+    triggers: (await db.execute('SELECT * FROM proactive_triggers')).rows,
+    pending: await messages.listUnextracted(DEFAULT_PERSONA_ID),
+  });
+  return { run, snapshot, messages, facts, triggers };
 }
 
 describe('ChatOrchestrator & BackgroundDreamer end-to-end', () => {
@@ -95,6 +130,79 @@ describe('ChatOrchestrator & BackgroundDreamer end-to-end', () => {
     expect(f?.value).toContain('乌龙茶');
     const p = await personas.get(DEFAULT_PERSONA_ID);
     expect(p?.intimacy).toBe(11);
+  });
+
+  it.each(['before', 'after'])('rolls back and retries once if markExtracted fails %s its UPDATE', async point => {
+    const { run, snapshot, messages } = await setupDreamBatch();
+    const before = await snapshot();
+    expect(before.pending).toHaveLength(2);
+    const mark = messages.markExtracted.bind(messages);
+    jest.spyOn(messages, 'markExtracted').mockImplementationOnce(async ids => {
+      if (point === 'after') await mark(ids);
+      throw new Error('disk full');
+    });
+
+    await expect(run()).rejects.toThrow('disk full');
+    expect(await snapshot()).toEqual(before);
+
+    const report = await run();
+    expect(report).toMatchObject({
+      processedMessages: 2,
+      facts: [{ kind: 'inserted' }, { kind: 'inserted' }],
+      episodicId: expect.any(String),
+      triggerId: expect.any(String),
+      precomputedTriggers: 1,
+    });
+    expect(await snapshot()).toMatchObject({
+      persona: { intimacy: 11, trust: 11, moodValence: 0.1, unresolvedThought: '记得问面试结果' },
+      facts: [
+        { attribute: 'city', value: '上海', access_count: 1 },
+        { attribute: 'drink', value: '乌龙茶', access_count: 1 },
+      ],
+      episodes: [{ id: report.episodicId, capsule_text: '聊了明天的面试' }],
+      fts: [{ id: report.episodicId }],
+      triggers: [{ id: report.triggerId, event_summary: '面试', status: 'ready' }],
+      pending: [],
+    });
+  });
+
+  it('rolls back mood and the first fact when the second upsert fails', async () => {
+    const { run, snapshot, facts } = await setupDreamBatch();
+    const before = await snapshot();
+    const upsert = facts.upsert.bind(facts);
+    jest.spyOn(facts, 'upsert')
+      .mockImplementationOnce(upsert)
+      .mockRejectedValueOnce(new Error('fact failed'));
+
+    await expect(run()).rejects.toThrow('fact failed');
+    expect(await snapshot()).toEqual(before);
+  });
+
+  it('keeps extraction committed when trigger precomputation fails', async () => {
+    const { run, snapshot, triggers } = await setupDreamBatch();
+    jest.spyOn(triggers, 'markReady').mockRejectedValueOnce(new Error('trigger failed'));
+
+    await expect(run()).rejects.toThrow('trigger failed');
+    expect(await snapshot()).toMatchObject({
+      persona: { intimacy: 11 },
+      facts: [{ attribute: 'city' }, { attribute: 'drink' }],
+      episodes: [{ capsule_text: '聊了明天的面试' }],
+      triggers: [{ status: 'pending' }],
+      pending: [],
+    });
+    expect((await run()).skippedReason).toBe('no_messages');
+  });
+
+  it('uses the inner driver for fact and episode transactions', async () => {
+    // As on device, keep the root handle distinct from the one passed to the callback.
+    // Re-entering the root transaction queue would wait for this dream to finish.
+    const { db, messages, dreamer } = await setup({ ...createNodeDriver() });
+    await messages.append(DEFAULT_PERSONA_ID, 'user', '我改喝乌龙茶了');
+    const rootTransaction = jest.spyOn(db, 'transaction');
+    const report = await dreamer.run(DEFAULT_PERSONA_ID, { charging: true, batteryLevel: 1 }, { force: true });
+    expect(report.facts).toHaveLength(1);
+    expect(report.episodicId).toBeTruthy();
+    expect(rootTransaction).toHaveBeenCalledTimes(1);
   });
 
   it('supports regenerate, editReply, and pinMessageAsMemory', async () => {

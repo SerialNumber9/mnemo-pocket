@@ -7,7 +7,10 @@ import type { ExtractionResult } from './schema';
 const HOUR = 3_600_000;
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
-/** Applies one validated extraction result atomically-ish to the memory kernel. */
+/**
+ * Pass the caller's transaction through to both stores. On op-sqlite only
+ * the inner driver flattens nested transactions into the current one.
+ */
 export async function applyExtraction(
   db: SqlDriver,
   deps: { facts: FactStore; episodic: EpisodicStore; now?: () => number },
@@ -29,7 +32,7 @@ export async function applyExtraction(
   );
 
   const facts: UpsertOutcome[] = [];
-  for (const f of r.facts) facts.push(await deps.facts.upsert(personaId, f));
+  for (const f of r.facts) facts.push(await deps.facts.upsert(personaId, f, db));
 
   const episodicId = r.episodic_capsule
     ? await deps.episodic.add(personaId, {
@@ -37,7 +40,7 @@ export async function applyExtraction(
         importance: r.importance,
         halfLifeDays: clamp(r.half_life_days, 1, 365),
         occurredAt: now,
-      })
+      }, db)
     : null;
 
   let triggerId: string | null = null;

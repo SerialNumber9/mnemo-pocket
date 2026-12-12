@@ -123,13 +123,17 @@ export class BackgroundDreamer {
       if (this.yieldToForeground()) return { ...EMPTY_REPORT, skippedReason: 'preempted' };
 
       const parsed = parseExtraction(res.text);
-      const applied = await applyExtraction(
-        this.deps.db,
-        { facts: this.deps.facts, episodic: this.deps.episodic, now: this.deps.now },
-        personaId,
-        parsed,
-      );
-      await this.deps.messages.markExtracted(pendingMsgs.map(m => m.id));
+      // A retry must never reapply mood deltas or memories from a failed batch.
+      const applied = await this.deps.db.transaction(async tx => {
+        const result = await applyExtraction(
+          tx,
+          { facts: this.deps.facts, episodic: this.deps.episodic, now: this.deps.now },
+          personaId,
+          parsed,
+        );
+        await this.deps.messages.markExtracted(pendingMsgs.map(m => m.id));
+        return result;
+      });
 
       // Precompute proactive outreach messages for pending triggers, stopping
       // between triggers if chat arrives.
