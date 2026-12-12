@@ -104,7 +104,12 @@ describe('ChatOrchestrator & BackgroundDreamer end-to-end', () => {
     expect((await messages.recent(DEFAULT_PERSONA_ID, 5))[1].content).toBe('辛苦啦，早点休息');
 
     const r2 = await orchestrator.regenerate(r1.assistantMessage.id);
-    expect(r2.assistantMessage.id).not.toBe(r1.assistantMessage.id);
+    // Regeneration replaces the reply in place: same id, new content, still one row.
+    expect(r2.assistantMessage.id).toBe(r1.assistantMessage.id);
+    const afterRegen = await messages.recent(DEFAULT_PERSONA_ID, 5);
+    expect(afterRegen.filter(m => m.role === 'assistant')).toHaveLength(1);
+    expect(afterRegen[1].content).toBe(r2.assistantMessage.content);
+    expect(afterRegen[1].content).not.toBe('辛苦啦，早点休息');
 
     const memId = await orchestrator.pinMessageAsMemory('周一下午两点有重要面试');
     expect(memId).toBeTruthy();
