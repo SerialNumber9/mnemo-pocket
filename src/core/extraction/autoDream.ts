@@ -16,9 +16,12 @@ import type { DreamReport } from './dreamer';
  * engine) is not final: the scheduler re-arms itself with exponential backoff
  * so a device that is plugged in later still gets its extraction. A completed
  * cycle that processed messages re-arms after `minIntervalMs` to drain the
- * backlog, up to `maxCycles` rounds per background session. Every re-armed
- * tick still goes through the same mutex grace/power gate, and only one timer
- * and one run can exist at a time.
+ * backlog, up to `maxCycles` rounds per background session. While charging, a
+ * skipped tick retries up to `chargingMaxRetryMs` and a productive session
+ * keeps rotating after `chargingMinIntervalMs`, bounded by `maxChargingCycles`
+ * rounds — charging is the main overnight extraction window, so it is relaxed
+ * but still bounded. Every re-armed tick still goes through the same mutex
+ * grace/power gate, and only one timer and one run can exist at a time.
  */
 export type AutoDreamPhase = 'active' | 'background' | 'inactive';
 
@@ -53,6 +56,28 @@ export interface AutoDreamDeps {
   minIntervalMs?: number;
   /** Maximum cycles per background session (reset on each new background entry). */
   maxCycles?: number;
+  /**
+   * Retry ceiling for skipped ticks while the device is charging. Default 60s.
+   * Charging is the main overnight extraction window, so a skipped tick (no
+   * persona yet, engine still held, transient error) is retried sooner than the
+   * non-charging 300s ceiling. Read at the moment the delay is computed.
+   */
+  chargingMaxRetryMs?: number;
+  /**
+   * Delay between successive cycles while charging and a backlog remains.
+   * Default 30s. One dreamer.run is itself capped at 30 messages, so a 30s gap
+   * does not turn the engine into a resident load; every round still re-passes
+   * the mutex gate, so an unplugged low-battery device is stopped on the next
+   * round.
+   */
+  chargingMinIntervalMs?: number;
+  /**
+   * Cycle ceiling per background session while charging. Default 60 rounds
+   * (~30 minutes at 30s gaps plus dreamer time). Deliberately bounded so a
+   * misbehaving dreamer cannot spin all night; the budget is renewed by the
+   * next new background session or reset(), same as `maxCycles`.
+   */
+  maxChargingCycles?: number;
 }
 
 /** What one tick achieved, used to decide whether and when to re-arm. */
@@ -76,6 +101,9 @@ export class AutoDreamScheduler {
   private readonly maxRetryMs: number;
   private readonly minIntervalMs: number;
   private readonly maxCycles: number;
+  private readonly chargingMaxRetryMs: number;
+  private readonly chargingMinIntervalMs: number;
+  private readonly maxChargingCycles: number;
   private readonly logError: (message: string, error: unknown) => void;
   /** Current backoff delay for skipped ticks; grows on each skip. */
   private retryDelayMs: number;
@@ -90,6 +118,9 @@ export class AutoDreamScheduler {
     this.maxRetryMs = deps.maxRetryMs ?? 300_000;
     this.minIntervalMs = deps.minIntervalMs ?? 60_000;
     this.maxCycles = deps.maxCycles ?? 5;
+    this.chargingMaxRetryMs = deps.chargingMaxRetryMs ?? 60_000;
+    this.chargingMinIntervalMs = deps.chargingMinIntervalMs ?? 30_000;
+    this.maxChargingCycles = deps.maxChargingCycles ?? 60;
     this.retryDelayMs = this.minRetryMs;
     this.logError =
       deps.logError ?? ((message, error) => console.warn(message, error));
@@ -167,6 +198,10 @@ export class AutoDreamScheduler {
     this.running = true;
     let outcome: TickOutcome = 'aborted';
     let report: DreamReport | null = null;
+    // Power read for this tick, passed to afterTick so charging only affects
+    // the next computed delay. Null on paths that skip before reading it (mock
+    // engine) or when the read itself throws.
+    let power: PowerState | null = null;
     try {
       // Cheapest check first: under the demo/mock engine an automatic cycle
       // would persist heuristic keyword guesses as facts, so skip before
@@ -177,7 +212,7 @@ export class AutoDreamScheduler {
         outcome = 'skipped';
         return;
       }
-      const power = await this.deps.getPowerState();
+      power = await this.deps.getPowerState();
       // Re-check after the async read: the app may have returned to the
       // foreground while we were asking for the battery state.
       if (this.disposed || this.phase !== 'background') return;
@@ -206,20 +241,37 @@ export class AutoDreamScheduler {
     } finally {
       this.running = false;
       this.clearForegroundRequest();
-      this.afterTick(outcome, report);
+      this.afterTick(outcome, report, power);
     }
   }
 
   /**
    * Decide whether another tick is worth scheduling. Called only after
    * `running` is cleared so `scheduleIn` is allowed to arm the timer.
+   *
+   * `power` is the state read by this tick. Charging only changes delays
+   * computed here ("the next calculation"); it never shortens a timer already
+   * armed, and plugging in produces no AppState event that would force a tick.
    */
-  private afterTick(outcome: TickOutcome, report: DreamReport | null): void {
+  private afterTick(
+    outcome: TickOutcome,
+    report: DreamReport | null,
+    power: PowerState | null,
+  ): void {
     if (this.disposed || this.phase !== 'background') return;
 
+    const charging = power?.charging === true;
+
     if (outcome === 'skipped') {
+      if (charging) {
+        // Backoff accrued before plugging in (possibly at the 300s ceiling)
+        // must not keep doubling at that ceiling after plug-in: restart from
+        // the floor and use the charging ceiling from here on.
+        this.retryDelayMs = this.minRetryMs;
+      }
+      const cap = charging ? this.chargingMaxRetryMs : this.maxRetryMs;
       const delay = this.retryDelayMs;
-      this.retryDelayMs = Math.min(this.retryDelayMs * 2, this.maxRetryMs);
+      this.retryDelayMs = Math.min(this.retryDelayMs * 2, cap);
       this.scheduleIn(delay);
       return;
     }
@@ -230,8 +282,11 @@ export class AutoDreamScheduler {
     // found work and finished it; more may remain behind the 30-message cap.
     const hasMoreWork = report !== null && report.processedMessages > 0 && !report.skippedReason;
     if (!hasMoreWork) return;
-    if (this.cycleCount >= this.maxCycles) return;
-    this.scheduleIn(this.minIntervalMs);
+    // Charging keeps a productive session rotating, bounded by a larger cycle
+    // ceiling; a non-charging device keeps the original maxCycles budget.
+    const cap = charging ? this.maxChargingCycles : this.maxCycles;
+    if (this.cycleCount >= cap) return;
+    this.scheduleIn(charging ? this.chargingMinIntervalMs : this.minIntervalMs);
   }
 
   /** Ask the dreamer to stop between steps because the user is back (or memory is tight). */
