@@ -138,7 +138,9 @@ export class CancelRequestedError extends Error {
 interface DownloadAttempt {
   // The disk probe runs before the new state is visible to subscribers.
   precheckState?: DownloadState;
-  cancelPending?: boolean;
+  nativeId?: string;
+  nativePromise?: Promise<DownloadEvent>;
+  cancelled?: boolean;
 }
 
 /**
@@ -148,14 +150,14 @@ interface DownloadAttempt {
 export class ModelDownloadCoordinator {
   private states = new Map<string, DownloadState>();
   private active = new Map<string, DownloadAttempt>();
-  private nativeIds = new Map<string, string>();
+  private retiredNativeIds = new Set<string>();
   private subscription: { remove(): void } | null = null;
   private listeners = new Set<() => void>();
 
   constructor(private deps: DownloadCoordinatorDeps) {
     assertPrivateModelsDir(deps.modelsDir);
     this.subscription = deps.bridge.addListener('MnemoDownloadProgress', event => {
-      if (event.downloadId) this.registerNativeId(event.modelId, event.downloadId);
+      if (!this.registerNativeId(event.modelId, event.downloadId)) return;
       const current = this.states.get(event.modelId);
       if (!current || current.status !== 'downloading') return;
       this.set({
@@ -215,7 +217,8 @@ export class ModelDownloadCoordinator {
       throw new Error('该模型不适合当前档位，无法下载');
     }
     const existing = this.states.get(model.id);
-    if (existing?.status === 'downloading' || this.active.has(model.id)) return; // duplicate request: no-op
+    const previous = this.active.get(model.id);
+    if (existing?.status === 'downloading' || (previous && !previous.cancelled)) return;
     if (existing?.status === 'done' && this.isInstalled(model.file)) return;
 
     const initialState: DownloadState = {
@@ -251,7 +254,6 @@ export class ModelDownloadCoordinator {
             error: insufficientSpaceMessage(requiredBytes, freeBytes),
           });
           this.active.delete(model.id);
-          this.nativeIds.delete(model.id);
           return;
         }
       }
@@ -260,10 +262,18 @@ export class ModelDownloadCoordinator {
     attempt.precheckState = undefined;
     this.set(initialState);
     try {
-      const event = await this.deps.bridge.download(downloadRequestFor(model));
-      // A deleted attempt can still supply its id, but must not finish a retry.
+      const event = await this.downloadNative(downloadRequestFor(model), attempt, previous);
+      // Even after a retry, the original promise can supply its own missing id.
       this.sendPendingCancel(attempt, event.downloadId);
+      if (event.status !== 'downloading' && event.downloadId) {
+        this.retiredNativeIds.add(event.downloadId);
+      }
       if (this.active.get(model.id) !== attempt) return;
+      if (event.status === 'downloading') {
+        if (this.retiredNativeIds.has(event.downloadId)) throw new CancelRequestedError();
+        this.registerNativeId(model.id, event.downloadId);
+        return;
+      }
       this.afterDownload(model.id, {
         modelId: model.id,
         fileName: model.file,
@@ -273,8 +283,7 @@ export class ModelDownloadCoordinator {
       });
     } catch (e) {
       if (this.active.get(model.id) !== attempt) return;
-      this.active.delete(model.id);
-      this.nativeIds.delete(model.id);
+      this.retireAttempt(model.id);
       if (this.states.get(model.id)?.status === 'cancelled') return;
       const isCancelled =
         e instanceof CancelRequestedError || (e instanceof Error && /cancel/i.test(e.message));
@@ -289,36 +298,73 @@ export class ModelDownloadCoordinator {
     }
   }
 
-  /** Native progress events carry the download id, so cancellation works even before the promise settles. */
-  registerNativeId(modelId: string, downloadId: string): void {
-    const attempt = this.active.get(modelId);
-    if (!attempt || !downloadId) return;
-    if (this.states.get(modelId)?.status === 'downloading') {
-      this.nativeIds.set(modelId, downloadId);
-    } else {
-      this.sendPendingCancel(attempt, downloadId);
+  private async downloadNative(
+    request: DownloadRequest,
+    attempt: DownloadAttempt,
+    previous?: DownloadAttempt,
+  ): Promise<DownloadEvent> {
+    attempt.nativePromise = this.deps.bridge.download(request);
+    const event = await attempt.nativePromise;
+    if (event.status !== 'downloading') return event;
+
+    // Android returns the existing writer's id when the file is still busy.
+    // A cancelled writer may expose its id for the first time here.
+    if (previous?.cancelled) this.sendPendingCancel(previous, event.downloadId);
+    if (!this.retiredNativeIds.has(event.downloadId)) return event;
+
+    // Retry once after the writer exits, unless this retry was itself cancelled.
+    await previous?.nativePromise?.catch(() => undefined);
+    if (this.active.get(request.modelId) !== attempt || attempt.cancelled) {
+      throw new CancelRequestedError();
     }
+    attempt.nativePromise = this.deps.bridge.download(request);
+    return attempt.nativePromise;
+  }
+
+  /** Only the first live id may bind to an attempt and report progress for it. */
+  registerNativeId(modelId: string, downloadId: string): boolean {
+    const attempt = this.active.get(modelId);
+    if (!attempt || attempt.precheckState || !downloadId || this.retiredNativeIds.has(downloadId)) {
+      return false;
+    }
+    if (attempt.cancelled) {
+      this.sendPendingCancel(attempt, downloadId);
+      return false;
+    }
+    const bound = this.liveNativeId(attempt);
+    if (bound && bound !== downloadId) return false;
+    attempt.nativeId = downloadId;
+    return true;
+  }
+
+  // An older promise can identify a previously unrecognised progress id as its own.
+  private liveNativeId(attempt: DownloadAttempt): string | undefined {
+    const id = attempt.nativeId;
+    return id && !this.retiredNativeIds.has(id) ? id : undefined;
   }
 
   private sendPendingCancel(attempt: DownloadAttempt, downloadId: string): void {
-    if (!attempt.cancelPending || !downloadId) return;
-    attempt.cancelPending = false;
+    if (!attempt.cancelled || attempt.nativeId || !downloadId || this.retiredNativeIds.has(downloadId)) {
+      return;
+    }
+    attempt.nativeId = downloadId;
+    this.retiredNativeIds.add(downloadId);
     this.deps.bridge.cancel(downloadId).catch(() => undefined);
   }
 
   async cancel(modelId: string): Promise<void> {
     const attempt = this.active.get(modelId);
     const current = attempt?.precheckState ?? this.states.get(modelId);
-    if (current?.status !== 'downloading') return;
+    if (!attempt || current?.status !== 'downloading') return;
 
-    const id = this.nativeIds.get(modelId);
-    if (attempt?.precheckState) {
+    const id = this.liveNativeId(attempt);
+    attempt.nativeId = id;
+    attempt.cancelled = true;
+    if (attempt.precheckState) {
       // No native call exists yet. Invalidate this probe so it cannot start one.
       this.active.delete(modelId);
-    } else if (attempt && !id) {
-      attempt.cancelPending = true;
     }
-    this.nativeIds.delete(modelId);
+    if (id) this.retiredNativeIds.add(id);
     this.set({ ...current, status: 'cancelled', error: undefined });
     if (id) await this.deps.bridge.cancel(id);
   }
@@ -327,7 +373,6 @@ export class ModelDownloadCoordinator {
     if (this.active.has(model.id)) await this.cancel(model.id);
     await this.deps.bridge.deleteModel(model.file);
     this.active.delete(model.id);
-    this.nativeIds.delete(model.id);
     this.states.delete(model.id);
     this.emit();
     await this.refresh();
@@ -339,9 +384,14 @@ export class ModelDownloadCoordinator {
     this.listeners.clear();
   }
 
-  private afterDownload(modelId: string, finalState: DownloadState): void {
+  private retireAttempt(modelId: string): void {
+    const id = this.active.get(modelId)?.nativeId;
+    if (id) this.retiredNativeIds.add(id);
     this.active.delete(modelId);
-    this.nativeIds.delete(modelId);
+  }
+
+  private afterDownload(modelId: string, finalState: DownloadState): void {
+    this.retireAttempt(modelId);
     // A cancelled download can still settle its native promise; keep the cancelled state.
     if (this.states.get(modelId)?.status === 'cancelled') return;
     this.set(finalState);

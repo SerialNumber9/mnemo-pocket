@@ -291,6 +291,118 @@ describe('ModelDownloadCoordinator cancellation and resume', () => {
     coord.dispose();
   });
 
+  it('starts a retry before the cancelled native download settles', async () => {
+    const bridge = new ControlledBridge();
+    const pending = bridge.queuePending();
+    const retry = bridge.queuePending();
+    const coord = setup(bridge);
+
+    const first = coord.start(model);
+    coord.registerNativeId(model.id, 'A');
+    await coord.cancel(model.id);
+    const second = coord.start(model);
+    expect(bridge.downloads).toHaveLength(2);
+    expect(coord.statesById[model.id].status).toBe('downloading');
+
+    const oldEvent = doneEvent(bridge.downloads[0], { downloadId: 'A' });
+    bridge.emit(oldEvent);
+    expect(coord.statesById[model.id].status).toBe('downloading');
+    pending.resolve(oldEvent);
+    await first;
+    expect(coord.statesById[model.id].status).toBe('downloading');
+    retry.resolve(doneEvent(bridge.downloads[1], { downloadId: 'B' }));
+    await second;
+    expect(coord.statesById[model.id].status).toBe('done');
+    coord.dispose();
+  });
+
+  it('ignores late progress from a cancelled id and cancels the retry by its own id', async () => {
+    const bridge = new ControlledBridge();
+    const pending = bridge.queuePending();
+    const retry = bridge.queuePending();
+    const coord = setup(bridge);
+
+    const first = coord.start(model);
+    coord.registerNativeId(model.id, 'A');
+    await coord.cancel(model.id);
+    const oldEvent = doneEvent(bridge.downloads[0], { downloadId: 'A' });
+    pending.resolve(oldEvent);
+    await first;
+
+    const second = coord.start(model);
+    bridge.emit({ ...oldEvent, status: 'downloading', receivedBytes: 5 });
+    expect(coord.statesById[model.id].receivedBytes).toBe(0);
+    await coord.cancel(model.id);
+    expect(bridge.canceled).toEqual(['A']);
+
+    retry.resolve(doneEvent(bridge.downloads[1], { downloadId: 'B' }));
+    await second;
+    expect(bridge.canceled).toEqual(['A', 'B']);
+    expect(coord.statesById[model.id].status).toBe('cancelled');
+    expect(coord.isInstalled(model.file)).toBe(false);
+    expect(bridge.installed).toEqual([]);
+    expect(bridge.listModels).not.toHaveBeenCalled();
+    coord.dispose();
+  });
+
+  it('keeps the first progress id of a retry while the old id is still unknown', async () => {
+    const bridge = new ControlledBridge();
+    const pending = bridge.queuePending();
+    const retry = bridge.queuePending();
+    const coord = setup(bridge);
+
+    const first = coord.start(model);
+    await coord.cancel(model.id);
+    const second = coord.start(model);
+    const current = doneEvent(bridge.downloads[1], { downloadId: 'B' });
+    bridge.emit({ ...current, status: 'downloading', receivedBytes: 7 });
+    expect(coord.statesById[model.id].receivedBytes).toBe(7);
+
+    const old = doneEvent(bridge.downloads[0], { downloadId: 'A' });
+    coord.registerNativeId(model.id, 'A');
+    bridge.emit(old);
+    expect(coord.statesById[model.id].status).toBe('downloading');
+    expect(coord.statesById[model.id].receivedBytes).toBe(7);
+    pending.resolve(old);
+    await first;
+    expect(bridge.canceled).toEqual(['A']);
+
+    await coord.cancel(model.id);
+    expect(bridge.canceled).toEqual(['A', 'B']);
+    retry.reject(new CancelRequestedError());
+    await second;
+    coord.dispose();
+  });
+
+  it('retries after Android reports that the cancelled job still owns the file', async () => {
+    const bridge = new ControlledBridge();
+    const pending = bridge.queuePending();
+    const duplicate = bridge.queuePending();
+    const coord = setup(bridge);
+
+    const first = coord.start(model);
+    coord.registerNativeId(model.id, 'A');
+    await coord.cancel(model.id);
+    const second = coord.start(model);
+    duplicate.resolve(
+      doneEvent(bridge.downloads[1], {
+        downloadId: 'A',
+        status: 'downloading',
+        receivedBytes: 0,
+      }),
+    );
+    pending.reject(new CancelRequestedError());
+    await Promise.all([first, second]);
+
+    expect(bridge.downloads).toHaveLength(3);
+    expect(bridge.downloads[2]).toEqual(bridge.downloads[1]);
+    expect(bridge.canceled).toEqual(['A']);
+    expect(coord.statesById[model.id].status).toBe('done');
+    expect(coord.isInstalled(model.file)).toBe(true);
+    expect(bridge.listModels).toHaveBeenCalledTimes(1);
+    coord.dispose();
+  });
+
   it('can redownload immediately after deleting an active download', async () => {
     const bridge = new ControlledBridge();
     const pending = bridge.queuePending();
