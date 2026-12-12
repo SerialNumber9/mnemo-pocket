@@ -16,6 +16,20 @@ time (the earliest unresolved one) and walks to the next after the user
 resolves it. Resolved ids are also held in a per-session set, so a failed
 `markStatus` write cannot make the same card pop back.
 
+## Delivering a card
+
+Tapping the card body appends the displayed text (`precomputedMessage`, falling
+back to `eventSummary` when null) to the active persona's chat as an `assistant`
+message. `ChatScreen` awaits `MessageStore.append` before calling
+`TriggerStore.markStatus` with `sent`. If the append fails, the trigger stays
+`ready` and the user can retry. If only the status write fails, the message
+still appears in chat and the card stays hidden for the rest of the session.
+
+The message intentionally keeps the default `extracted = 0` so it participates
+in a later dream. The extractor labels turns by role and treats proactive
+messages like any other assistant turn. For example, “明天面试加油！” can
+reinforce an existing memory graph entry about the user's interview.
+
 ## Returning to the foreground
 
 `AppContext` installs a single `AppState` listener. On `active` it calls
