@@ -97,3 +97,77 @@ jobs:
           name: debug-apk
           path: android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+
+  assemble-release:
+    name: Verify release signing and assemble APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.x'
+          cache: npm
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Install pinned SDK components
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          CMDLINE="$(ls -d "$SDK_ROOT"/cmdline-tools/*/bin | sort -V | tail -1)"
+          yes | "$CMDLINE/sdkmanager" --licenses > /dev/null
+          "$CMDLINE/sdkmanager" --install "platforms;android-37.0" \
+            "build-tools;37.0.0" "ndk;28.2.13676358" "cmake;3.30.5"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify release fails without signing configuration
+        working-directory: android
+        run: |
+          unset MNEMO_KEYSTORE_FILE MNEMO_KEYSTORE_PASSWORD MNEMO_KEY_ALIAS MNEMO_KEY_PASSWORD
+          # Gradle falls back to this file for any unset signing value.
+          if [[ -e keystore.properties ]]; then
+            echo "::error::Expected no android/keystore.properties in CI"
+            exit 1
+          fi
+          log="$RUNNER_TEMP/unsigned-release.log"
+          if ./gradlew assembleRelease --no-daemon >"$log" 2>&1; then
+            echo "::error::assembleRelease succeeded without signing configuration"
+            exit 1
+          fi
+          if ! grep -F 'Missing release signing configuration' "$log"; then
+            cat "$log"
+            exit 1
+          fi
+
+      - name: Assemble release APK with a disposable CI key
+        working-directory: android
+        run: |
+          export MNEMO_KEYSTORE_FILE="$RUNNER_TEMP/mnemo-ci.p12"
+          export MNEMO_KEY_ALIAS=mnemo-ci
+          password="$(openssl rand -hex 16)"
+          export MNEMO_KEYSTORE_PASSWORD="$password" MNEMO_KEY_PASSWORD="$password"
+          trap 'rm -f "$MNEMO_KEYSTORE_FILE"' EXIT
+          keytool -genkeypair -noprompt -storetype PKCS12 \
+            -keystore "$MNEMO_KEYSTORE_FILE" -alias "$MNEMO_KEY_ALIAS" \
+            -storepass:env MNEMO_KEYSTORE_PASSWORD -keypass:env MNEMO_KEY_PASSWORD \
+            -keyalg RSA -keysize 2048 -validity 7 -dname "CN=MnemoPocket CI"
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Upload CI-signed universal release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MnemoPocket-1.0-universal-release.apk
+          path: android/app/build/outputs/apk/release/MnemoPocket-1.0-universal-release.apk
+          if-no-files-found: error
+          retention-days: 7
