@@ -11,7 +11,7 @@
  */
 import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
-import { Alert, Text, TextInput, TouchableOpacity } from 'react-native';
+import { Alert, Modal, Text, TextInput, TouchableOpacity } from 'react-native';
 import type { Message } from '../src/core/memory/messageStore';
 import { SendStoppedError } from '../src/core/orchestrator/chatOrchestrator';
 import { ChatScreen } from '../src/ui/screens/ChatScreen';
@@ -120,10 +120,11 @@ async function renderChat(h: Harness): Promise<ReactTestRenderer.ReactTestRender
   return tree;
 }
 
-/** Opens the long-press menu on the old reply and presses "重新生成". */
-async function pressRegenerate(
+/** Opens the long-press menu on the old reply and presses the requested action. */
+async function pressReplyAction(
   tree: ReactTestRenderer.ReactTestRenderer,
   alertSpy: jest.SpyInstance,
+  label: '重新生成' | '修改回复',
 ): Promise<void> {
   const bubble = findBubble(tree, '旧回复');
   expect(bubble).toBeDefined();
@@ -134,10 +135,10 @@ async function pressRegenerate(
     text?: string;
     onPress?: () => void | Promise<void>;
   }[];
-  const regen = actions.find(a => a.text === '重新生成');
-  expect(regen).toBeDefined();
+  const action = actions.find(a => a.text === label);
+  expect(action).toBeDefined();
   await ReactTestRenderer.act(async () => {
-    await regen!.onPress!();
+    await action!.onPress!();
   });
 }
 
@@ -166,7 +167,7 @@ it('does not regenerate while a send is busy', async () => {
   });
 
   // Busy: the long-press menu still opens, but regenerate must not start.
-  await pressRegenerate(tree, alertSpy);
+  await pressReplyAction(tree, alertSpy, '重新生成');
   expect(regenerate).not.toHaveBeenCalled();
 
   await ReactTestRenderer.act(async () => {
@@ -183,7 +184,7 @@ it('regenerates when idle and refreshes the list on success', async () => {
   const h = harness({ regenerate }, [{ ...USER }, { ...OLD_REPLY }]);
   const tree = await renderChat(h);
 
-  await pressRegenerate(tree, alertSpy);
+  await pressReplyAction(tree, alertSpy, '重新生成');
 
   expect(regenerate).toHaveBeenCalledTimes(1);
   expect(regenerate.mock.calls[0][0]).toBe('a1');
@@ -200,7 +201,7 @@ it('shows a non-retryable inline error when regenerate fails, keeping the list',
   const h = harness({ regenerate }, [{ ...USER }, { ...OLD_REPLY }]);
   const tree = await renderChat(h);
 
-  await pressRegenerate(tree, alertSpy);
+  await pressReplyAction(tree, alertSpy, '重新生成');
 
   const errorRow = findErrorRow(tree);
   expect(errorRow).toBeDefined();
@@ -220,10 +221,43 @@ it('treats a stop during regenerate as silent', async () => {
   const h = harness({ regenerate }, [{ ...USER }, { ...OLD_REPLY }]);
   const tree = await renderChat(h);
 
-  await pressRegenerate(tree, alertSpy);
+  await pressReplyAction(tree, alertSpy, '重新生成');
 
   expect(findErrorRow(tree)).toBeUndefined();
   expect(h.refreshState).toHaveBeenCalledTimes(1);
+
+  alertSpy.mockRestore();
+  await ReactTestRenderer.act(async () => tree.unmount());
+});
+
+it('shows the edit error and keeps the draft open until a corrected reply is saved', async () => {
+  const alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+  const editReply = jest.fn(async () => undefined).mockRejectedValueOnce(new Error('回复内容不能为空'));
+  const h = harness({ editReply }, [{ ...USER }, { ...OLD_REPLY }]);
+  const tree = await renderChat(h);
+  await pressReplyAction(tree, alertSpy, '修改回复');
+
+  const modal = () => tree.root.findByType(Modal);
+  const saveDraft = async (draft: string) => {
+    await ReactTestRenderer.act(async () => {
+      modal().findByType(TextInput).props.onChangeText(draft);
+    });
+    await ReactTestRenderer.act(async () => {
+      await findBubble(tree, '保存')!.props.onPress();
+    });
+  };
+
+  await saveDraft('   ');
+  expect(editReply).toHaveBeenCalledWith(OLD_REPLY.id, '   ');
+  expect(alertSpy).toHaveBeenCalledWith('保存失败', '回复内容不能为空');
+  expect(modal().props.visible).toBe(true);
+  expect(modal().findByType(TextInput).props.value).toBe('   ');
+  expect(h.refreshState).not.toHaveBeenCalled();
+
+  await saveDraft('新回复');
+  expect(editReply).toHaveBeenLastCalledWith(OLD_REPLY.id, '新回复');
+  expect(h.refreshState).toHaveBeenCalledTimes(1);
+  expect(modal().props.visible).toBe(false);
 
   alertSpy.mockRestore();
   await ReactTestRenderer.act(async () => tree.unmount());
