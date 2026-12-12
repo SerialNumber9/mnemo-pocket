@@ -174,7 +174,7 @@ describe('MemoryInspectorScreen backup actions', () => {
     await ReactTestRenderer.act(async () => tree.unmount());
   });
 
-  it('imports a typed path, shows the summary, and refreshes state', async () => {
+  async function importTypedPath(supersededLinksDropped: number, triggerSourceLinksDropped: number) {
     const refreshState = jest.fn(async () => undefined);
     const readArchive = jest.fn(async () => emptyArchive());
     const importMemory = jest.fn(async () => ({
@@ -182,12 +182,12 @@ describe('MemoryInspectorScreen backup actions', () => {
       personasSkipped: 1,
       factsAdded: 2,
       factsSkipped: 1,
-      supersededLinksDropped: 0,
+      supersededLinksDropped,
       episodicAdded: 3,
       episodicSkipped: 0,
       triggersAdded: 0,
       triggersSkipped: 0,
-      triggerSourceLinksDropped: 0,
+      triggerSourceLinksDropped,
     }));
     const tree = await render(
       { getDb: () => fakeDb, readArchive, importMemory },
@@ -210,9 +210,35 @@ describe('MemoryInspectorScreen backup actions', () => {
     expect(importMemory).toHaveBeenCalledWith(fakeDb, expect.objectContaining({ version: 1 }));
     expect(refreshState).toHaveBeenCalledTimes(1);
     const body = texts(tree);
+    await ReactTestRenderer.act(async () => tree.unmount());
+    return body;
+  }
+
+  it('imports a typed path, shows the summary, and refreshes state', async () => {
+    const body = await importTypedPath(0, 0);
     expect(body).toContain('事实 新增 2 / 跳过 1');
     expect(body).toContain('情景 新增 3 / 跳过 0');
-    await ReactTestRenderer.act(async () => tree.unmount());
+    expect(body).not.toContain('未能恢复');
+  });
+
+  it('appends both dropped link counts to the import summary', async () => {
+    const body = await importTypedPath(2, 1);
+    expect(body).toContain('事实 新增 2 / 跳过 1');
+    expect(body).toContain(
+      '人设 新增 0 / 跳过 1。\n归档中缺少对应记录，未能恢复 2 条事实取代关系、1 条触发器对来源事实的引用。',
+    );
+  });
+
+  it('mentions only trigger sources when no supersession links were dropped', async () => {
+    const body = await importTypedPath(0, 4);
+    expect(body).toContain('归档中缺少对应记录，未能恢复 4 条触发器对来源事实的引用。');
+    expect(body).not.toContain('事实取代关系');
+  });
+
+  it('mentions only supersession links when no trigger sources were dropped', async () => {
+    const body = await importTypedPath(3, 0);
+    expect(body).toContain('归档中缺少对应记录，未能恢复 3 条事实取代关系。');
+    expect(body).not.toContain('触发器对来源事实的引用');
   });
 
   it('shows a readable error when the DB is not ready', async () => {
