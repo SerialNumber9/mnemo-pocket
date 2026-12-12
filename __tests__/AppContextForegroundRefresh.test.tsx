@@ -15,7 +15,7 @@
  */
 import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
-import { AppState } from 'react-native';
+import { AppState, Text } from 'react-native';
 import { AppProvider, useApp, type AppRuntime } from '../src/ui/context/AppContext';
 import { BackgroundDreamer } from '../src/core/extraction/dreamer';
 import { DEFAULT_PERSONA_ID } from '../src/core/memory/personaStore';
@@ -130,7 +130,8 @@ async function renderApp(children: React.ReactNode = <Probe />): Promise<ReactTe
 
 function emitAppState(state: string): void {
   const addEventListener = AppState.addEventListener as unknown as jest.Mock;
-  const [, handler] = addEventListener.mock.calls[0];
+  // StrictMode removes the first subscription and installs a new one.
+  const [, handler] = addEventListener.mock.lastCall!;
   ReactTestRenderer.act(() => {
     handler(state);
   });
@@ -184,6 +185,50 @@ afterEach(() => {
 });
 
 describe('foreground re-query', () => {
+  it('only refreshes from committed stores when a StrictMode render suspends', async () => {
+    const { promise, resolve } = Promise.withResolvers<void>();
+
+    function Messages() {
+      const { ready, messages } = useApp();
+      // Suspend the update that first gives refreshState access to the stores.
+      if (ready) React.use(promise);
+      return <Text>{messages.map(m => m.content).join('') || '暂无消息'}</Text>;
+    }
+
+    let tree!: ReactTestRenderer.ReactTestRenderer;
+    await ReactTestRenderer.act(async () => {
+      tree = ReactTestRenderer.create(
+        <React.StrictMode>
+          <React.Suspense fallback={<Text>等待提交</Text>}>
+            <AppProvider>
+              <Messages />
+            </AppProvider>
+          </React.Suspense>
+        </React.StrictMode>,
+      );
+    });
+
+    try {
+      expect(allText(tree)).toBe('等待提交');
+      queryLog.length = 0;
+      emitAppState('active');
+      await settle();
+      expect(refreshQueries(DEFAULT_PERSONA_ID)).toHaveLength(0);
+
+      await ReactTestRenderer.act(async () => resolve());
+      expect(allText(tree)).toBe('暂无消息');
+
+      await insertMessage('m-committed', '提交后的消息');
+      queryLog.length = 0;
+      emitAppState('active');
+      await settle();
+      expect(allText(tree)).toBe('提交后的消息');
+      expect(refreshQueries(DEFAULT_PERSONA_ID).filter(q => q.sql.includes('FROM messages'))).toHaveLength(1);
+    } finally {
+      await ReactTestRenderer.act(async () => tree.unmount());
+    }
+  });
+
   it('re-reads the active persona, messages and facts on every return to foreground', async () => {
     const tree = await renderApp();
     expect(runtime!.ready).toBe(true);
