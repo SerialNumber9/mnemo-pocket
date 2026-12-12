@@ -18,8 +18,8 @@ import type { SqlDriver } from '../src/core/db/SqlDriver';
 import { migrate } from '../src/core/db/schema';
 import type { FactStore } from '../src/core/memory/factStore';
 import { DEFAULT_PERSONA_ID, PersonaStore } from '../src/core/memory/personaStore';
-import { TriggerStore } from '../src/core/memory/triggerStore';
-import { ChatScreen } from '../src/ui/screens/ChatScreen';
+import { TriggerStore, TRIGGER_EXPIRE_MS } from '../src/core/memory/triggerStore';
+import { ChatScreen, relativeDayLabel } from '../src/ui/screens/ChatScreen';
 import { useApp, type AppRuntime } from '../src/ui/context/AppContext';
 import { createNodeDriver } from '../src/core/__tests__/helpers/nodeDriver';
 
@@ -182,11 +182,13 @@ async function press(node: TestNode): Promise<void> {
   await flush();
 }
 
+const DAY = 24 * 3600 * 1000;
+
 beforeEach(() => mockedUseApp.mockReset());
 
 it('shows the precomputed message of the due ready trigger', async () => {
   const { db, close } = await setup();
-  await insertTrigger(db, { id: 't1', triggerAt: 100, precomputedMessage: '最近睡得好吗？' });
+  await insertTrigger(db, { id: 't1', triggerAt: Date.now() - 60_000, precomputedMessage: '最近睡得好吗？' });
   const h = harness(db);
   const tree = await render(h);
 
@@ -201,7 +203,7 @@ it('shows the precomputed message of the due ready trigger', async () => {
 
 it('falls back to eventSummary when no precomputed message exists', async () => {
   const { db, close } = await setup();
-  await insertTrigger(db, { id: 't1', triggerAt: 100, eventSummary: '明天有面试', precomputedMessage: null });
+  await insertTrigger(db, { id: 't1', triggerAt: Date.now() - 60_000, eventSummary: '明天有面试', precomputedMessage: null });
   const h = harness(db);
   const tree = await render(h);
 
@@ -213,7 +215,7 @@ it('falls back to eventSummary when no precomputed message exists', async () => 
 
 it('dismiss marks the trigger dismissed, hides it, and it stays hidden on refresh', async () => {
   const { db, triggerStore, close } = await setup();
-  await insertTrigger(db, { id: 't1', triggerAt: 100 });
+  await insertTrigger(db, { id: 't1', triggerAt: Date.now() - 60_000 });
   const h = harness(db);
   const tree = await render(h);
   expect(findCard(tree)).toBeDefined();
@@ -235,7 +237,7 @@ it('dismiss marks the trigger dismissed, hides it, and it stays hidden on refres
 
 it('the card body consumes the trigger as sent and hides it', async () => {
   const { db, close } = await setup();
-  await insertTrigger(db, { id: 't1', triggerAt: 100 });
+  await insertTrigger(db, { id: 't1', triggerAt: Date.now() - 60_000 });
   const h = harness(db);
   const tree = await render(h);
 
@@ -251,8 +253,8 @@ it('the card body consumes the trigger as sent and hides it', async () => {
 
 it('shows only the earliest due trigger, then the next after it is dismissed', async () => {
   const { db, close } = await setup();
-  await insertTrigger(db, { id: 'later', triggerAt: 300, precomputedMessage: '后一条' });
-  await insertTrigger(db, { id: 'earlier', triggerAt: 100, precomputedMessage: '前一条' });
+  await insertTrigger(db, { id: 'later', triggerAt: Date.now() - 30_000, precomputedMessage: '后一条' });
+  await insertTrigger(db, { id: 'earlier', triggerAt: Date.now() - 60_000, precomputedMessage: '前一条' });
   const h = harness(db);
   const tree = await render(h);
 
@@ -271,7 +273,7 @@ it('shows only the earliest due trigger, then the next after it is dismissed', a
 
 it('ignores triggers that are not ready or not yet due', async () => {
   const { db, close } = await setup();
-  await insertTrigger(db, { id: 'pending', triggerAt: 100, status: 'pending' });
+  await insertTrigger(db, { id: 'pending', triggerAt: Date.now() - 60_000, status: 'pending' });
   await insertTrigger(db, { id: 'future', triggerAt: Date.now() + 60_000 });
   const h = harness(db);
   const tree = await render(h);
@@ -295,7 +297,7 @@ it('renders no card when there are no triggers', async () => {
 
 it('never re-shows a card whose markStatus failed', async () => {
   const { db, close } = await setup();
-  await insertTrigger(db, { id: 't1', triggerAt: 100 });
+  await insertTrigger(db, { id: 't1', triggerAt: Date.now() - 60_000 });
   const h = harness(db);
   // Simulate a DB write failure: the local session guard must still hold.
   jest.spyOn(TriggerStore.prototype, 'markStatus').mockRejectedValueOnce(new Error('db busy'));
@@ -319,4 +321,89 @@ it('no trigger store (facts unavailable) renders no card and does not throw', as
   const tree = await render(h);
   expect(findCard(tree)).toBeUndefined();
   await ReactTestRenderer.act(async () => tree.unmount());
+});
+
+it('expires the stale head card and immediately shows the next due trigger', async () => {
+  const { db, triggerStore, close } = await setup();
+  const now = Date.now();
+  // The head of the queue is 10 days late: past the 7-day window.
+  await insertTrigger(db, { id: 'stale', triggerAt: now - 10 * DAY, precomputedMessage: '十天前的旧卡' });
+  await insertTrigger(db, { id: 'fresh', triggerAt: now - DAY, precomputedMessage: '今天的卡' });
+  const h = harness(db);
+  const tree = await render(h);
+
+  // refreshTriggers ran dismissExpired before listDueReady: the stale row is
+  // dismissed in the DB and never rendered; the fresh one takes the card.
+  expect(cardText(tree)).toContain('今天的卡');
+  expect(cardText(tree)).not.toContain('十天前的旧卡');
+  const { rows } = await db.execute(`SELECT status FROM proactive_triggers WHERE id = 'stale'`);
+  expect(rows[0].status).toBe('dismissed');
+  // The fresh trigger stays ready (not expired, not consumed).
+  expect(await triggerStore.listDueReady(DEFAULT_PERSONA_ID)).toHaveLength(1);
+
+  await ReactTestRenderer.act(async () => tree.unmount());
+  close();
+});
+
+it('keeps a trigger that is exactly seven days late, but expires one a millisecond older', async () => {
+  const { db, close } = await setup();
+  // Freeze the clock: otherwise the sweep runs a few milliseconds after the
+  // fixture is written and "exactly 7 days" drifts into the expired side.
+  const now = 1_800_000_000_000;
+  jest.spyOn(Date, 'now').mockReturnValue(now);
+  await insertTrigger(db, { id: 'edge', triggerAt: now - TRIGGER_EXPIRE_MS, precomputedMessage: '刚好七天' });
+  const h = harness(db);
+  const tree = await render(h);
+
+  // `<` bound: exactly expireMs late is not "more than 7 days".
+  expect(cardText(tree)).toContain('刚好七天');
+
+  await ReactTestRenderer.act(async () => tree.unmount());
+  jest.restoreAllMocks();
+  close();
+});
+
+it('labels a trigger more than a day old with its age, and leaves a fresh one unlabeled', async () => {
+  const { db, close } = await setup();
+  const now = Date.now();
+  await insertTrigger(db, { id: 'old', triggerAt: now - 3 * DAY, precomputedMessage: '三天前的关怀' });
+  const h = harness(db);
+  const tree = await render(h);
+
+  expect(cardText(tree)).toContain('三天前的关怀');
+  expect(cardText(tree)).toContain('3 天前');
+
+  await ReactTestRenderer.act(async () => tree.unmount());
+  close();
+});
+
+it('shows no age label for a trigger that just became due', async () => {
+  const { db, close } = await setup();
+  await insertTrigger(db, { id: 'fresh', triggerAt: Date.now() - 60_000, precomputedMessage: '刚到期' });
+  const h = harness(db);
+  const tree = await render(h);
+
+  const age = tree.root.findAll(n => n.props?.testID === 'proactive-trigger-age');
+  expect(age).toHaveLength(0);
+  expect(cardText(tree)).toContain('刚到期');
+
+  await ReactTestRenderer.act(async () => tree.unmount());
+  close();
+});
+
+describe('relativeDayLabel', () => {
+  const T = 1_800_000_000_000;
+
+  it('returns an empty string under 24 hours', () => {
+    expect(relativeDayLabel(T, T)).toBe('');
+    expect(relativeDayLabel(T, T + DAY - 1)).toBe('');
+  });
+
+  it('switches to "N 天前" at exactly 24h and floors thereafter', () => {
+    expect(relativeDayLabel(T, T + DAY)).toBe('1 天前');
+    // 47.9h still floors to one day.
+    expect(relativeDayLabel(T, T + 47.9 * 3600 * 1000)).toBe('1 天前');
+    expect(relativeDayLabel(T, T + 2 * DAY)).toBe('2 天前');
+    expect(relativeDayLabel(T, T + 3 * DAY + 5)).toBe('3 天前');
+  });
 });

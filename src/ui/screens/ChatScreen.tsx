@@ -11,7 +11,7 @@ import {
 } from 'react-native';
 import type { Message } from '../../core/memory/messageStore';
 import { moodLabelFromValence } from '../../core/memory/personaStore';
-import { TriggerStore, type ProactiveTrigger } from '../../core/memory/triggerStore';
+import { TriggerStore, TRIGGER_EXPIRE_MS, type ProactiveTrigger } from '../../core/memory/triggerStore';
 import { SendStoppedError } from '../../core/orchestrator/chatOrchestrator';
 import { useApp } from '../context/AppContext';
 
@@ -32,6 +32,19 @@ function readableSendError(e: unknown): string {
 
 function isStopError(e: unknown): boolean {
   return e instanceof SendStoppedError || (e instanceof Error && e.name === 'SendStoppedError');
+}
+
+const DAY_MS = 24 * 3600 * 1000;
+
+/**
+ * Age label for a trigger card. Fresh triggers (< 24h old) carry no label; an
+ * older one reads "N 天前" so a stale-but-still-relevant card is honest about
+ * how late it is. Distinct from `formatOccurredAt`, which renders a timestamp.
+ */
+export function relativeDayLabel(triggerAt: number, now: number): string {
+  const age = now - triggerAt;
+  if (age < DAY_MS) return '';
+  return `${Math.floor(age / DAY_MS)} 天前`;
 }
 
 interface SendFailure {
@@ -78,6 +91,12 @@ export function ChatScreen() {
       return;
     }
     try {
+      // Expire old ready triggers first, so a card from ten days ago cannot
+      // outrank today's. A failed sweep must not cost the user the card: the
+      // due read below still runs and shows whatever is current.
+      await triggerStore
+        .dismissExpired(activePersonaId, TRIGGER_EXPIRE_MS)
+        .catch(() => undefined);
       const due = await triggerStore.listDueReady(activePersonaId);
       setActiveTrigger(due.find(t => !handledTriggerIds.current.has(t.id)) ?? null);
     } catch {
@@ -224,6 +243,7 @@ export function ChatScreen() {
   };
 
   const moodLabel = persona ? moodLabelFromValence(persona.moodValence) : '平静';
+  const triggerAge = activeTrigger ? relativeDayLabel(activeTrigger.triggerAt, Date.now()) : '';
   const displayData: Message[] =
     streaming !== null
       ? [...messages, { id: '__stream__', personaId: '', role: 'assistant', content: streaming || '…', extracted: false, createdAt: Date.now() }]
@@ -256,6 +276,11 @@ export function ChatScreen() {
             <Text style={styles.triggerText}>
               {activeTrigger.precomputedMessage ?? activeTrigger.eventSummary}
             </Text>
+            {triggerAge !== '' && (
+              <Text style={styles.triggerAge} testID="proactive-trigger-age">
+                {triggerAge}
+              </Text>
+            )}
           </TouchableOpacity>
           <TouchableOpacity
             onPress={() => resolveTrigger(activeTrigger, 'dismissed')}
@@ -357,6 +382,7 @@ const styles = StyleSheet.create({
   triggerMain: { flex: 1 },
   triggerLabel: { color: '#9fd8c0', fontSize: 11, letterSpacing: 1, marginBottom: 3 },
   triggerText: { color: '#eee', fontSize: 14, lineHeight: 20 },
+  triggerAge: { color: '#777', fontSize: 11, marginTop: 3 },
   triggerClose: { paddingHorizontal: 8, paddingVertical: 4 },
   triggerCloseText: { color: '#888', fontSize: 13 },
   bubble: { marginVertical: 4, padding: 10, borderRadius: 12, maxWidth: '82%' },
