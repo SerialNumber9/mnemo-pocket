@@ -17,7 +17,7 @@ export const DEFAULT_ANDROID_MODELS_DIR = '/data/user/0/com.mnemopocket/files/mo
 const FALLBACK: AndroidDeviceSnapshot = {
   totalRamBytes: 12 * GB,
   availRamBytes: 6 * GB,
-  rssBytes: 0.25 * GB,
+  rssBytes: 0, // Without a native reading the UI must show unknown.
   gpuAccel: true,
   modelsDir: DEFAULT_ANDROID_MODELS_DIR,
   snapshotsDir: '/data/user/0/com.mnemopocket/files/kv_snapshots',
@@ -40,11 +40,7 @@ function validRssBytes(bytes: unknown): number | null {
 export async function getAndroidDeviceInfo(): Promise<AndroidDeviceSnapshot> {
   if (!nativeMod?.getDeviceInfo) return FALLBACK;
   try {
-    const snapshot = await nativeMod.getDeviceInfo();
-    // Only startup lacks a previous sample. Keep the rest of the real device profile.
-    return validRssBytes(snapshot.rssBytes) === null
-      ? { ...snapshot, rssBytes: FALLBACK.rssBytes }
-      : snapshot;
+    return await nativeMod.getDeviceInfo();
   } catch {
     return FALLBACK;
   }

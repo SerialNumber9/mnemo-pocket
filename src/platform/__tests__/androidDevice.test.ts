@@ -132,18 +132,15 @@ describe('getAndroidRssBytes', () => {
     }
   });
 
-  it.each([0, 512 * MB])(
-    'uses the default only for missing startup RSS, keeping the device profile (%p)',
+  it.each([0, -1, 512 * MB])(
+    'preserves the native startup RSS (%p) but drops unknown periodic samples',
     async rssBytes => {
       const profile = { totalRamBytes: 4096 * MB, gpuAccel: false };
       const getDeviceInfo = jest.fn(async () => ({ ...profile, rssBytes }));
       const device = loadDevice({ getDeviceInfo });
 
-      await expect(device.getAndroidDeviceInfo()).resolves.toEqual({
-        ...profile,
-        rssBytes: rssBytes || 256 * MB,
-      });
-      await expect(device.getAndroidRssBytes()).resolves.toBe(rssBytes || null);
+      await expect(device.getAndroidDeviceInfo()).resolves.toEqual({ ...profile, rssBytes });
+      await expect(device.getAndroidRssBytes()).resolves.toBe(rssBytes > 0 ? rssBytes : null);
     },
   );
 
@@ -166,6 +163,7 @@ describe('getAndroidRssBytes', () => {
 
   it('returns null when the native module is absent', async () => {
     const device = loadDevice(undefined);
+    await expect(device.getAndroidDeviceInfo()).resolves.toMatchObject({ rssBytes: 0 });
     await expect(device.getAndroidRssBytes()).resolves.toBeNull();
   });
 
@@ -189,6 +187,7 @@ describe('getAndroidRssBytes', () => {
         throw new Error('DEVICE_INFO_ERR');
       }),
     });
+    await expect(device.getAndroidDeviceInfo()).resolves.toMatchObject({ rssBytes: 0 });
     await expect(device.getAndroidRssBytes()).resolves.toBeNull();
   });
 
