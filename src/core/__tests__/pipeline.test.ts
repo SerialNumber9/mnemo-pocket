@@ -91,7 +91,28 @@ async function setupDreamBatch() {
     triggers: (await db.execute('SELECT * FROM proactive_triggers')).rows,
     pending: await messages.listUnextracted(DEFAULT_PERSONA_ID),
   });
-  return { run, snapshot, messages, facts, triggers };
+  const expectSuccessfulRetry = async () => {
+    const report = await run();
+    expect(report).toMatchObject({
+      processedMessages: 2,
+      facts: [{ kind: 'inserted' }, { kind: 'inserted' }],
+      episodicId: expect.any(String),
+      triggerId: expect.any(String),
+      precomputedTriggers: 1,
+    });
+    expect(await snapshot()).toMatchObject({
+      persona: { intimacy: 11, trust: 11, moodValence: 0.1, unresolvedThought: '记得问面试结果' },
+      facts: [
+        { attribute: 'city', value: '上海', access_count: 1 },
+        { attribute: 'drink', value: '乌龙茶', access_count: 1 },
+      ],
+      episodes: [{ id: report.episodicId, capsule_text: '聊了明天的面试' }],
+      fts: [{ id: report.episodicId }],
+      triggers: [{ id: report.triggerId, event_summary: '面试', status: 'ready' }],
+      pending: [],
+    });
+  };
+  return { db, run, snapshot, expectSuccessfulRetry, messages, facts, triggers };
 }
 
 describe('ChatOrchestrator & BackgroundDreamer end-to-end', () => {
@@ -133,7 +154,7 @@ describe('ChatOrchestrator & BackgroundDreamer end-to-end', () => {
   });
 
   it.each(['before', 'after'])('rolls back and retries once if markExtracted fails %s its UPDATE', async point => {
-    const { run, snapshot, messages } = await setupDreamBatch();
+    const { run, snapshot, expectSuccessfulRetry, messages } = await setupDreamBatch();
     const before = await snapshot();
     expect(before.pending).toHaveLength(2);
     const mark = messages.markExtracted.bind(messages);
@@ -144,26 +165,26 @@ describe('ChatOrchestrator & BackgroundDreamer end-to-end', () => {
 
     await expect(run()).rejects.toThrow('disk full');
     expect(await snapshot()).toEqual(before);
+    await expectSuccessfulRetry();
+  });
 
-    const report = await run();
-    expect(report).toMatchObject({
-      processedMessages: 2,
-      facts: [{ kind: 'inserted' }, { kind: 'inserted' }],
-      episodicId: expect.any(String),
-      triggerId: expect.any(String),
-      precomputedTriggers: 1,
+  it('rolls back the entire batch and retries once if the trigger INSERT fails', async () => {
+    const { db, run, snapshot, expectSuccessfulRetry } = await setupDreamBatch();
+    const before = await snapshot();
+    expect(before.pending).toHaveLength(2);
+    const execute = db.execute.bind(db);
+    const spy = jest.spyOn(db, 'execute');
+    spy.mockImplementation(async (sql, params) => {
+      if (/^\s*INSERT\s+INTO\s+proactive_triggers\b/i.test(sql)) {
+        spy.mockRestore();
+        throw new Error('trigger insert failed');
+      }
+      return execute(sql, params);
     });
-    expect(await snapshot()).toMatchObject({
-      persona: { intimacy: 11, trust: 11, moodValence: 0.1, unresolvedThought: '记得问面试结果' },
-      facts: [
-        { attribute: 'city', value: '上海', access_count: 1 },
-        { attribute: 'drink', value: '乌龙茶', access_count: 1 },
-      ],
-      episodes: [{ id: report.episodicId, capsule_text: '聊了明天的面试' }],
-      fts: [{ id: report.episodicId }],
-      triggers: [{ id: report.triggerId, event_summary: '面试', status: 'ready' }],
-      pending: [],
-    });
+
+    await expect(run()).rejects.toThrow('trigger insert failed');
+    expect(await snapshot()).toEqual(before);
+    await expectSuccessfulRetry();
   });
 
   it('rolls back mood and the first fact when the second upsert fails', async () => {
