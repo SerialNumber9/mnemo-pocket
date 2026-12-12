@@ -6,9 +6,14 @@
  * samples, and must survive native failures (including the 0 that
  * `Debug.getPss()` returns on non-debuggable processes) without throwing.
  */
+import type { RssReading } from '../androidDevice';
 import { RssSampler } from '../rssSampler';
 
 const INTERVAL = 60_000;
+
+function reading(bytes: number): RssReading {
+  return { bytes, source: 'activity_manager' };
+}
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -21,7 +26,7 @@ function deferred<T>() {
 }
 
 function makeSampler(overrides: Partial<ConstructorParameters<typeof RssSampler>[0]> = {}) {
-  const sample = jest.fn(async () => 100 * 1024 * 1024);
+  const sample = jest.fn(async () => reading(100 * 1024 * 1024));
   const onSample = jest.fn();
   const logError = jest.fn();
   const sampler = new RssSampler({
@@ -54,7 +59,7 @@ it('samples immediately on start, then once per interval', async () => {
   sampler.start();
   expect(sample).toHaveBeenCalledTimes(1);
   await flush();
-  expect(onSample).toHaveBeenCalledWith(100 * 1024 * 1024);
+  expect(onSample).toHaveBeenCalledWith(reading(100 * 1024 * 1024));
 
   await jest.advanceTimersByTimeAsync(INTERVAL);
   expect(sample).toHaveBeenCalledTimes(2);
@@ -117,9 +122,9 @@ it('samples immediately and resumes the period when back to active', async () =>
 
 it('logs a rejected sample, keeps the timer, and succeeds on the next tick', async () => {
   const sample = jest
-    .fn<Promise<number | null>, []>()
+    .fn<Promise<RssReading | null>, []>()
     .mockRejectedValueOnce(new Error('RSS_ERR'))
-    .mockResolvedValue(200 * 1024 * 1024);
+    .mockResolvedValue(reading(200 * 1024 * 1024));
   const { sampler, onSample, logError } = makeSampler({ sample });
 
   sampler.start();
@@ -128,15 +133,15 @@ it('logs a rejected sample, keeps the timer, and succeeds on the next tick', asy
   expect(logError).toHaveBeenCalledTimes(1);
 
   await jest.advanceTimersByTimeAsync(INTERVAL);
-  expect(onSample).toHaveBeenCalledWith(200 * 1024 * 1024);
+  expect(onSample).toHaveBeenCalledWith(reading(200 * 1024 * 1024));
   sampler.dispose();
 });
 
 it('treats a null sample as unknown and keeps sampling', async () => {
   const sample = jest
-    .fn<Promise<number | null>, []>()
+    .fn<Promise<RssReading | null>, []>()
     .mockResolvedValueOnce(null)
-    .mockResolvedValue(300 * 1024 * 1024);
+    .mockResolvedValue(reading(300 * 1024 * 1024));
   const { sampler, onSample, logError } = makeSampler({ sample });
 
   sampler.start();
@@ -145,14 +150,14 @@ it('treats a null sample as unknown and keeps sampling', async () => {
   expect(logError).toHaveBeenCalledTimes(1);
 
   await jest.advanceTimersByTimeAsync(INTERVAL);
-  expect(onSample).toHaveBeenCalledWith(300 * 1024 * 1024);
+  expect(onSample).toHaveBeenCalledWith(reading(300 * 1024 * 1024));
   sampler.dispose();
 });
 
 it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY])(
   'treats a non-positive or non-finite result (%p) as a failure',
   async value => {
-    const { sampler, onSample, logError } = makeSampler({ sample: jest.fn(async () => value) });
+    const { sampler, onSample, logError } = makeSampler({ sample: jest.fn(async () => reading(value)) });
     sampler.start();
     await flush();
     expect(onSample).not.toHaveBeenCalled();
@@ -162,7 +167,7 @@ it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY])(
 );
 
 it('skips ticks while a sample is still in flight (no queueing)', async () => {
-  const pending = deferred<number | null>();
+  const pending = deferred<RssReading | null>();
   const sample = jest.fn(() => pending.promise);
   const { sampler, onSample } = makeSampler({ sample });
 
@@ -171,9 +176,9 @@ it('skips ticks while a sample is still in flight (no queueing)', async () => {
   await jest.advanceTimersByTimeAsync(INTERVAL * 4);
   expect(sample).toHaveBeenCalledTimes(1);
 
-  pending.resolve(400 * 1024 * 1024);
+  pending.resolve(reading(400 * 1024 * 1024));
   await flush();
-  expect(onSample).toHaveBeenCalledWith(400 * 1024 * 1024);
+  expect(onSample).toHaveBeenCalledWith(reading(400 * 1024 * 1024));
 
   // The timer kept running, so the next interval samples again.
   await jest.advanceTimersByTimeAsync(INTERVAL);
@@ -191,13 +196,13 @@ it('stops sampling after dispose', async () => {
 });
 
 it('drops a sample that resolves after dispose', async () => {
-  const pending = deferred<number | null>();
+  const pending = deferred<RssReading | null>();
   const { sampler, onSample } = makeSampler({ sample: jest.fn(() => pending.promise) });
   sampler.start();
   await flush();
 
   sampler.dispose();
-  pending.resolve(500 * 1024 * 1024);
+  pending.resolve(reading(500 * 1024 * 1024));
   await flush();
   expect(onSample).not.toHaveBeenCalled();
 });

@@ -18,6 +18,7 @@ interface FakeDeviceModule {
   getDeviceInfo?: jest.Mock;
   getPowerState?: jest.Mock;
   getFreeSpace?: jest.Mock;
+  getRssReading?: jest.Mock;
   getProcessRss?: jest.Mock;
   getRssBytes?: jest.Mock;
 }
@@ -81,6 +82,75 @@ describe('getFreeDiskBytes', () => {
   });
 });
 
+describe('RSS source', () => {
+  it.each([
+    ['activity_manager', 'activity_manager'],
+    ['debug_pss', 'debug_pss'],
+    ['none', 'none'],
+    [undefined, 'none'],
+    ['bogus', 'none'],
+    [null, 'none'],
+    ['', 'none'],
+  ])('normalizes %p to %p', (input, expected) => {
+    const { normalizeRssSource } = loadDevice(undefined);
+    expect(normalizeRssSource(input)).toBe(expected);
+  });
+
+  it.each(['activity_manager', 'debug_pss', 'none'])(
+    'preserves the native snapshot source %s from a single read',
+    async rssSource => {
+      const snapshot = { rssBytes: rssSource === 'none' ? 0 : 312 * 1024 ** 2, rssSource };
+      const getDeviceInfo = jest.fn(async () => snapshot);
+      const device = loadDevice({ getDeviceInfo });
+      await expect(device.getAndroidDeviceInfo()).resolves.toEqual(snapshot);
+      expect(getDeviceInfo).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('normalizes a malformed snapshot source without replacing a valid byte count', async () => {
+    const device = loadDevice({
+      getDeviceInfo: jest.fn(async () => ({ rssBytes: 2048, rssSource: 'bogus' })),
+    });
+    await expect(device.getAndroidDeviceInfo()).resolves.toEqual({ rssBytes: 2048, rssSource: 'none' });
+  });
+});
+
+describe('getAndroidRssReading', () => {
+  it.each([
+    ['activity_manager', 'activity_manager'],
+    ['debug_pss', 'debug_pss'],
+    ['bogus', 'none'],
+  ])('takes bytes and source from one %s reading', async (source, expected) => {
+    const bytes = 312 * 1024 ** 2;
+    const getRssReading = jest.fn(async () => ({ bytes, source }));
+    const getProcessRss = jest.fn();
+    const getRssBytes = jest.fn();
+    const getDeviceInfo = jest.fn();
+    const device = loadDevice({ getRssReading, getProcessRss, getRssBytes, getDeviceInfo });
+
+    await expect(device.getAndroidRssReading()).resolves.toEqual({ bytes, source: expected });
+    expect(getRssReading).toHaveBeenCalledTimes(1);
+    expect(getProcessRss).not.toHaveBeenCalled();
+    expect(getRssBytes).not.toHaveBeenCalled();
+    expect(getDeviceInfo).not.toHaveBeenCalled();
+  });
+
+  it('never retries an unavailable or failed reading through a legacy method', async () => {
+    const getRssReading = jest.fn()
+      .mockResolvedValueOnce({ bytes: 0, source: 'none' })
+      .mockRejectedValueOnce(new Error('RSS_ERR'))
+      .mockResolvedValueOnce({ bytes: 1024, source: 'debug_pss' });
+    const getProcessRss = jest.fn();
+    const device = loadDevice({ getRssReading, getProcessRss });
+
+    await expect(device.getAndroidRssReading()).resolves.toBeNull();
+    await expect(device.getAndroidRssReading()).resolves.toBeNull();
+    await expect(device.getAndroidRssBytes()).resolves.toBe(1024);
+    expect(getRssReading).toHaveBeenCalledTimes(3);
+    expect(getProcessRss).not.toHaveBeenCalled();
+  });
+});
+
 describe('getAndroidRssBytes', () => {
   const MB = 1024 ** 2;
 
@@ -110,7 +180,7 @@ describe('getAndroidRssBytes', () => {
     const onSample = jest.fn();
     const logError = jest.fn();
     const sampler = new RssSampler({
-      sample: device.getAndroidRssBytes,
+      sample: device.getAndroidRssReading,
       onSample,
       logError,
     });
@@ -118,14 +188,17 @@ describe('getAndroidRssBytes', () => {
     try {
       sampler.start();
       await jest.advanceTimersByTimeAsync(2 * DEFAULT_RSS_SAMPLE_INTERVAL_MS);
-      expect(onSample.mock.calls).toEqual([[512 * MB]]);
+      expect(onSample.mock.calls).toEqual([[{ bytes: 512 * MB, source: 'none' }]]);
       expect(logError).toHaveBeenCalledTimes(2);
       expect(logError).toHaveBeenLastCalledWith(expect.any(String), null);
       expect(getRssBytes).not.toHaveBeenCalled();
       expect(getDeviceInfo).not.toHaveBeenCalled();
 
       await jest.advanceTimersByTimeAsync(DEFAULT_RSS_SAMPLE_INTERVAL_MS);
-      expect(onSample.mock.calls).toEqual([[512 * MB], [640 * MB]]);
+      expect(onSample.mock.calls).toEqual([
+        [{ bytes: 512 * MB, source: 'none' }],
+        [{ bytes: 640 * MB, source: 'none' }],
+      ]);
     } finally {
       sampler.dispose();
       jest.useRealTimers();
@@ -139,7 +212,11 @@ describe('getAndroidRssBytes', () => {
       const getDeviceInfo = jest.fn(async () => ({ ...profile, rssBytes }));
       const device = loadDevice({ getDeviceInfo });
 
-      await expect(device.getAndroidDeviceInfo()).resolves.toEqual({ ...profile, rssBytes });
+      await expect(device.getAndroidDeviceInfo()).resolves.toEqual({
+        ...profile,
+        rssBytes,
+        rssSource: 'none', // Legacy snapshots have no source.
+      });
       await expect(device.getAndroidRssBytes()).resolves.toBe(rssBytes > 0 ? rssBytes : null);
     },
   );
@@ -163,7 +240,7 @@ describe('getAndroidRssBytes', () => {
 
   it('returns null when the native module is absent', async () => {
     const device = loadDevice(undefined);
-    await expect(device.getAndroidDeviceInfo()).resolves.toMatchObject({ rssBytes: 0 });
+    await expect(device.getAndroidDeviceInfo()).resolves.toMatchObject({ rssBytes: 0, rssSource: 'none' });
     await expect(device.getAndroidRssBytes()).resolves.toBeNull();
   });
 
@@ -187,7 +264,7 @@ describe('getAndroidRssBytes', () => {
         throw new Error('DEVICE_INFO_ERR');
       }),
     });
-    await expect(device.getAndroidDeviceInfo()).resolves.toMatchObject({ rssBytes: 0 });
+    await expect(device.getAndroidDeviceInfo()).resolves.toMatchObject({ rssBytes: 0, rssSource: 'none' });
     await expect(device.getAndroidRssBytes()).resolves.toBeNull();
   });
 
@@ -213,20 +290,30 @@ describe('MnemoDeviceModule RSS native contract', () => {
   it('reads total PSS for this PID and converts KB to bytes with 64-bit arithmetic', () => {
     expect(flat).toContain('getProcessMemoryInfo(intArrayOf(Process.myPid()))');
     expect(flat).toContain('firstOrNull()?.totalPss');
-    expect(flat).toContain('return pssKb * 1024L');
+    expect(flat).toContain('if (amKb > 0L) return RssReading(amKb * 1024L, "activity_manager")');
+    expect(kt.match(/\.getProcessMemoryInfo\(/g)).toHaveLength(1);
   });
 
-  it('falls back to Debug only on a zero or failed ActivityManager read in a debuggable app', () => {
-    expect(flat).toContain('catch (_: Exception) { 0L }');
+  it('uses Debug only after an invalid system sample in a debuggable app', () => {
+    expect(flat).toContain('catch (_: Exception) { 0L } if (amKb > 0L)');
     expect(flat).toContain('ApplicationInfo.FLAG_DEBUGGABLE');
-    expect(flat).toContain('if (amKb == 0L && debuggable) Debug.getPss() else amKb');
+    expect(flat.indexOf('if (amKb > 0L)')).toBeLessThan(flat.indexOf('if (debuggable)'));
+    expect(flat).toContain('if (debuggable) { val debugKb = try { Debug.getPss() } catch (_: Exception) { 0L }');
+    expect(flat).toContain('if (debugKb > 0L) return RssReading(debugKb * 1024L, "debug_pss")');
+    expect(flat).toContain('return RssReading(0L, "none")');
     expect(kt.match(/Debug\.getPss\(\)/g)).toHaveLength(1);
   });
 
-  it('shares the probe between startup, getProcessRss and its legacy alias', () => {
-    expect(flat).toContain('val rssBytes = readProcessRssBytes(am)');
+  it('exports both fields from one reading at startup and on every foreground tick', () => {
+    expect(flat).toContain('val rss = readProcessRss(am)');
+    expect(flat).toContain('putDouble("rssBytes", rss.bytes.toDouble()) putString("rssSource", rss.source)');
+    expect(flat).toContain('@ReactMethod fun getRssReading(promise: Promise) { try { val rss = readProcessRss()');
+    expect(flat).toContain('putDouble("bytes", rss.bytes.toDouble()) putString("source", rss.source)');
+  });
+
+  it('preserves both numeric bridge methods using the same probe', () => {
     expect(flat).toContain('@ReactMethod fun getProcessRss(promise: Promise)');
-    expect(flat).toContain('promise.resolve(readProcessRssBytes().toDouble())');
+    expect(flat).toContain('promise.resolve(readProcessRss().bytes.toDouble())');
     expect(flat).toContain('@ReactMethod fun getRssBytes(promise: Promise) = getProcessRss(promise)');
     expect(flat).toContain('promise.reject("RSS_ERR", e)');
   });

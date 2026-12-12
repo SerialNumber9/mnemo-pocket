@@ -48,12 +48,13 @@ class MnemoDeviceModule(private val reactCtx: ReactApplicationContext) :
 
       val hasVulkan =
         reactCtx.packageManager.hasSystemFeature(PackageManager.FEATURE_VULKAN_HARDWARE_LEVEL)
-      val rssBytes = readProcessRssBytes(am)
+      val rss = readProcessRss(am)
 
       val map = Arguments.createMap().apply {
         putDouble("totalRamBytes", mi.totalMem.toDouble())
         putDouble("availRamBytes", mi.availMem.toDouble())
-        putDouble("rssBytes", rssBytes.toDouble())
+        putDouble("rssBytes", rss.bytes.toDouble())
+        putString("rssSource", rss.source)
         putBoolean("gpuAccel", hasVulkan)
         putString("modelsDir", "${reactCtx.filesDir.absolutePath}/models")
         putString("snapshotsDir", "${reactCtx.filesDir.absolutePath}/kv_snapshots")
@@ -64,11 +65,13 @@ class MnemoDeviceModule(private val reactCtx: ReactApplicationContext) :
     }
   }
 
+  private data class RssReading(val bytes: Long, val source: String)
+
   /**
    * The RSS budget uses PSS as its estimate. Ask the system about our own PID
    * because the direct Debug probe can report zero in a release process.
    */
-  private fun readProcessRssBytes(manager: ActivityManager? = null): Long {
+  private fun readProcessRss(manager: ActivityManager? = null): RssReading {
     val amKb = try {
       val am = manager ?: reactCtx.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
       am.getProcessMemoryInfo(intArrayOf(Process.myPid()))
@@ -76,16 +79,38 @@ class MnemoDeviceModule(private val reactCtx: ReactApplicationContext) :
     } catch (_: Exception) {
       0L
     }
+    if (amKb > 0L) return RssReading(amKb * 1024L, "activity_manager")
+
     val debuggable = (reactCtx.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
-    val pssKb = if (amKb == 0L && debuggable) Debug.getPss() else amKb
-    // Keep the numeric bridge contract. JS treats zero as an unavailable sample.
-    return pssKb * 1024L
+    if (debuggable) {
+      val debugKb = try {
+        Debug.getPss()
+      } catch (_: Exception) {
+        0L
+      }
+      if (debugKb > 0L) return RssReading(debugKb * 1024L, "debug_pss")
+    }
+    return RssReading(0L, "none")
+  }
+
+  @ReactMethod
+  fun getRssReading(promise: Promise) {
+    try {
+      val rss = readProcessRss()
+      val map = Arguments.createMap().apply {
+        putDouble("bytes", rss.bytes.toDouble())
+        putString("source", rss.source)
+      }
+      promise.resolve(map)
+    } catch (e: Exception) {
+      promise.reject("RSS_ERR", e)
+    }
   }
 
   @ReactMethod
   fun getProcessRss(promise: Promise) {
     try {
-      promise.resolve(readProcessRssBytes().toDouble())
+      promise.resolve(readProcessRss().bytes.toDouble())
     } catch (e: Exception) {
       promise.reject("RSS_ERR", e)
     }

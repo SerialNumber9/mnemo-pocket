@@ -16,7 +16,7 @@ import { PersonaStore, type Persona } from '../../core/memory/personaStore';
 import { TriggerStore } from '../../core/memory/triggerStore';
 import { ChatOrchestrator } from '../../core/orchestrator/chatOrchestrator';
 import { ResourceMutex } from '../../core/runtime/resourceMutex';
-import { getAndroidDeviceInfo, getAndroidPowerState, getAndroidRssBytes, subscribeTrimMemory, type AndroidDeviceSnapshot } from '../../platform/androidDevice';
+import { getAndroidDeviceInfo, getAndroidPowerState, getAndroidRssReading, subscribeTrimMemory, type AndroidDeviceSnapshot } from '../../platform/androidDevice';
 import {
   bindEngineModels,
   createBackgroundModelHooks,
@@ -518,12 +518,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       // so memoryHealthy and the hub's RSS row track models loading/unloading.
       rssSamplerRef.current?.dispose();
       const rssSampler = new RssSampler({
-        sample: getAndroidRssBytes,
-        onSample: bytes => {
+        sample: getAndroidRssReading,
+        onSample: ({ bytes, source }) => {
           setDevice(prev =>
-            // Same value → same state object, so a 60s tick with no change
-            // causes no re-render.
-            prev && prev.rssBytes !== bytes ? { ...prev, rssBytes: bytes } : prev,
+            prev && (prev.rssBytes !== bytes || (prev.rssSource ?? 'none') !== source)
+              ? { ...prev, rssBytes: bytes, rssSource: source }
+              : prev,
           );
         },
         logError: (message, error) => {

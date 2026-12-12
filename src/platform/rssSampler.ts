@@ -3,7 +3,7 @@
  *
  * `getAndroidDeviceInfo()` snapshots RSS once at startup, so the memory-health
  * indicator and the Model Hub's RSS row go stale as models load or unload
- * during a long session. This sampler refreshes just the RSS number while the
+ * during a long session. This sampler refreshes the RSS reading while the
  * app is in the foreground; it never touches models, the mutex, or the dreamer.
  *
  * Everything is injected (clock via Jest fake timers, `sample`, `onSample`,
@@ -13,13 +13,15 @@
  * caller keeps its previous value, and the timer stays armed for the next
  * interval. Nothing is ever thrown into React.
  */
+import type { RssReading } from './androidDevice';
+
 export interface RssSamplerDeps {
   /** Sampling period; production uses the 60s default. */
   intervalMs?: number;
-  /** Reads process RSS in bytes, or `null` when the platform cannot tell. */
-  sample: () => Promise<number | null>;
-  /** Receives validated, finite, strictly-positive byte counts. */
-  onSample: (bytes: number) => void;
+  /** Reads process RSS and its source together, or `null` when unavailable. */
+  sample: () => Promise<RssReading | null>;
+  /** Receives only readings with a finite, strictly-positive byte count. */
+  onSample: (reading: RssReading) => void;
   logError?: (message: string, error: unknown) => void;
 }
 
@@ -27,8 +29,8 @@ export const DEFAULT_RSS_SAMPLE_INTERVAL_MS = 60_000;
 
 export class RssSampler {
   private readonly intervalMs: number;
-  private readonly sample: () => Promise<number | null>;
-  private readonly onSample: (bytes: number) => void;
+  private readonly sample: RssSamplerDeps['sample'];
+  private readonly onSample: RssSamplerDeps['onSample'];
   private readonly logError: (message: string, error: unknown) => void;
   private timer: ReturnType<typeof setInterval> | null = null;
   /** True while the app is in the foreground and the periodic timer is armed. */
@@ -87,9 +89,9 @@ export class RssSampler {
   private async tick(): Promise<void> {
     if (this.disposed || !this.running || this.inFlight) return;
     this.inFlight = true;
-    let bytes: number | null;
+    let reading: RssReading | null;
     try {
-      bytes = await this.sample();
+      reading = await this.sample();
     } catch (error) {
       this.inFlight = false;
       // A sample that lands after dispose is discarded without logging: the
@@ -101,19 +103,13 @@ export class RssSampler {
     }
     this.inFlight = false;
     if (this.disposed) return;
-    if (
-      bytes === null ||
-      typeof bytes !== 'number' ||
-      !Number.isFinite(bytes) ||
-      bytes <= 0
-    ) {
-      // Includes Debug.getPss()'s 0 on non-debuggable processes: report unknown
-      // and keep the caller's previous value rather than showing 0 MB.
-      this.logError('[rssSampler] RSS sample unavailable', bytes);
+    if (!reading || !Number.isFinite(reading.bytes) || reading.bytes <= 0) {
+      // Keep the last valid byte count and its source together.
+      this.logError('[rssSampler] RSS sample unavailable', reading);
       return;
     }
     try {
-      this.onSample(bytes);
+      this.onSample(reading);
     } catch (error) {
       this.logError('[rssSampler] RSS sample handler failed', error);
     }

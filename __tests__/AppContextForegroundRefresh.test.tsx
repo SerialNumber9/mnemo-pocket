@@ -55,7 +55,7 @@ jest.mock('../src/platform/androidDevice', () => ({
     modelsDir: MODELS_DIR,
     snapshotsDir: `${MODELS_DIR}/kv_snapshots`,
   })),
-  getAndroidRssBytes: jest.fn(async () => 0.25 * GB),
+  getAndroidRssReading: jest.fn(async () => ({ bytes: 0.25 * GB, source: 'none' })),
   getAndroidPowerState: jest.fn(async () => ({ charging: false, batteryLevel: 0.8 })),
   subscribeTrimMemory: jest.fn(() => jest.fn()),
 }));
