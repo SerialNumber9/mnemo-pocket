@@ -4,10 +4,13 @@ import { createNodeDriver } from '../../core/__tests__/helpers/nodeDriver';
 import {
   exportFileName,
   exportsDirFromModelsDir,
+  listArchiveExports,
   readArchiveFile,
   uniqueExportPath,
   writeArchiveFile,
+  type ArchiveFileEntry,
   type ArchiveFileSystem,
+  type ArchiveListing,
 } from '../memoryArchiveFile';
 
 /** In-memory FS so path construction and write behaviour are deterministic. */
@@ -159,5 +162,77 @@ describe('export -> write -> read -> parse', () => {
     const { path } = await writeArchiveFile(archive, { fs, modelsDir: MODELS_DIR });
     expect(await readArchiveFile(path, fs)).toEqual(archive);
     db.close();
+  });
+});
+
+const EXPORTS_DIR = '/data/user/0/com.mnemopocket/files/exports';
+
+function fakeListing(entries: ArchiveFileEntry[] | unknown): ArchiveListing {
+  return { listArchiveExports: async () => entries as ArchiveFileEntry[] };
+}
+
+describe('listArchiveExports', () => {
+  it('resolves absolute paths next to modelsDir', async () => {
+    const res = await listArchiveExports(
+      MODELS_DIR,
+      fakeListing([{ name: 'mnemo-export-a.json', size: 12, mtimeMs: 100 }]),
+    );
+    expect(res).toEqual([
+      {
+        name: 'mnemo-export-a.json',
+        path: `${EXPORTS_DIR}/mnemo-export-a.json`,
+        size: 12,
+        mtimeMs: 100,
+      },
+    ]);
+  });
+
+  it('sorts newest first and breaks equal mtimes by name descending', async () => {
+    const res = await listArchiveExports(
+      MODELS_DIR,
+      fakeListing([
+        { name: 'old.json', size: 1, mtimeMs: 100 },
+        { name: 'b-same.json', size: 1, mtimeMs: 200 },
+        { name: 'a-same.json', size: 1, mtimeMs: 200 },
+        { name: 'newest.json', size: 1, mtimeMs: 300 },
+      ]),
+    );
+    expect(res.map(e => e.name)).toEqual(['newest.json', 'b-same.json', 'a-same.json', 'old.json']);
+  });
+
+  it('returns [] for an empty directory', async () => {
+    await expect(listArchiveExports(MODELS_DIR, fakeListing([]))).resolves.toEqual([]);
+  });
+
+  it('propagates a listing failure as a readable error', async () => {
+    const listing: ArchiveListing = {
+      listArchiveExports: async () => {
+        throw new Error('ARCHIVE_FS_ERR: 路径必须位于应用私有目录内');
+      },
+    };
+    await expect(listArchiveExports(MODELS_DIR, listing)).rejects.toThrow(
+      /路径必须位于应用私有目录内/,
+    );
+  });
+
+  it('treats a malformed native response as an empty listing', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await expect(listArchiveExports(MODELS_DIR, fakeListing('nope'))).resolves.toEqual([]);
+    await expect(
+      listArchiveExports(MODELS_DIR, fakeListing([{ name: 'x.json' }])),
+    ).resolves.toEqual([]);
+    warn.mockRestore();
+  });
+
+  it('fails closed when the native module has no listArchiveExports', async () => {
+    let isolated!: typeof import('../memoryArchiveFile');
+    jest.isolateModules(() => {
+      const rn = require('react-native') as typeof import('react-native');
+      (rn.NativeModules as unknown as Record<string, unknown>).MnemoDevice = {};
+      isolated = require('../memoryArchiveFile') as typeof import('../memoryArchiveFile');
+    });
+    await expect(isolated.listArchiveExports(MODELS_DIR)).rejects.toThrow(
+      '当前设备不支持记忆文件读写',
+    );
   });
 });

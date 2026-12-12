@@ -21,8 +21,10 @@ import {
 import { DEFAULT_PERSONA_ID, moodLabelFromValence } from '../../core/memory/personaStore';
 import {
   nativeArchiveFileSystem,
+  listArchiveExports as defaultListArchiveExports,
   readArchiveFile,
   writeArchiveFile,
+  type ArchiveExport,
   type ArchiveFileSystem,
 } from '../../platform/memoryArchiveFile';
 import { getMemoryDb } from '../../platform/opSqliteDriver';
@@ -47,6 +49,8 @@ export interface MemoryArchiveDeps {
   importMemory: (db: SqlDriver, archive: MemoryArchive) => Promise<ImportSummary>;
   writeArchive: (archive: MemoryArchive) => Promise<string>;
   readArchive: (path: string) => Promise<MemoryArchive>;
+  /** Lists existing exports for the import picker; defaults to the native listing. */
+  listExports?: (modelsDir: string) => Promise<ArchiveExport[]>;
 }
 
 function errorMessage(e: unknown): string {
@@ -103,8 +107,13 @@ export function MemoryInspectorScreen({ deps }: { deps?: Partial<MemoryArchiveDe
   const [archiveMessage, setArchiveMessage] = useState<string | null>(null);
   const [importOpen, setImportOpen] = useState(false);
   const [importPath, setImportPath] = useState('');
+  const [listing, setListing] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
+  const [exportEntries, setExportEntries] = useState<ArchiveExport[]>([]);
+  const [listingError, setListingError] = useState<string | null>(null);
 
   const fs: ArchiveFileSystem = nativeArchiveFileSystem;
+  const listExports =
+    deps?.listExports ?? ((modelsDir: string) => defaultListArchiveExports(modelsDir));
   const actions: MemoryArchiveDeps = {
     getDb: deps?.getDb ?? getMemoryDb,
     exportMemory: deps?.exportMemory ?? defaultExportMemory,
@@ -116,6 +125,25 @@ export function MemoryInspectorScreen({ deps }: { deps?: Partial<MemoryArchiveDe
         return writeArchiveFile(archive, { fs, modelsDir: device.modelsDir }).then(r => r.path);
       }),
     readArchive: deps?.readArchive ?? (path => readArchiveFile(path, fs)),
+  };
+
+  const loadExportEntries = async () => {
+    setListing('loading');
+    setListingError(null);
+    try {
+      if (!device?.modelsDir) throw new Error('设备存储路径尚未就绪');
+      setExportEntries(await listExports(device.modelsDir));
+      setListing('ready');
+    } catch (e) {
+      setExportEntries([]);
+      setListingError(errorMessage(e));
+      setListing('error');
+    }
+  };
+
+  const openImport = () => {
+    setImportOpen(true);
+    loadExportEntries().catch(() => undefined);
   };
 
   const exportArchive = async () => {
@@ -257,7 +285,7 @@ export function MemoryInspectorScreen({ deps }: { deps?: Partial<MemoryArchiveDe
             <TouchableOpacity onPress={exportArchive} disabled={archiveBusy}>
               <Text style={[styles.link, archiveBusy && styles.disabled]}>导出记忆</Text>
             </TouchableOpacity>
-            <TouchableOpacity onPress={() => setImportOpen(true)} disabled={archiveBusy}>
+            <TouchableOpacity onPress={openImport} disabled={archiveBusy}>
               <Text style={[styles.link, archiveBusy && styles.disabled]}>导入记忆</Text>
             </TouchableOpacity>
           </View>
@@ -424,6 +452,28 @@ export function MemoryInspectorScreen({ deps }: { deps?: Partial<MemoryArchiveDe
         <View style={styles.modalBg}>
           <View style={styles.modalCard}>
             <Text style={styles.sectionTitle}>导入记忆</Text>
+            {listing === 'loading' ? <Text style={styles.meta}>正在读取…</Text> : null}
+            {listing === 'error' ? (
+              <Text style={styles.meta}>无法读取导出目录：{listingError}</Text>
+            ) : null}
+            {listing === 'ready' && exportEntries.length === 0 ? (
+              <Text style={styles.meta}>exports 目录里还没有导出文件，先导出一份吧。</Text>
+            ) : null}
+            {listing === 'ready' && exportEntries.length > 0 ? (
+              <ScrollView style={styles.archiveList}>
+                {exportEntries.map(entry => (
+                  <TouchableOpacity
+                    key={entry.path}
+                    style={styles.archiveRow}
+                    onPress={() => setImportPath(entry.path)}>
+                    <Text style={styles.archiveName} numberOfLines={1}>
+                      {entry.name}
+                    </Text>
+                    <Text style={styles.meta}>{formatOccurredAt(entry.mtimeMs)}</Text>
+                  </TouchableOpacity>
+                ))}
+              </ScrollView>
+            ) : null}
             <Text style={styles.meta}>粘贴导出文件的完整路径（Android 不支持弹窗输入）。</Text>
             <TextInput
               style={styles.input}
@@ -490,5 +540,16 @@ const styles = StyleSheet.create({
   modalBg: { flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'center', padding: 20 },
   modalCard: { backgroundColor: '#1c1f26', borderRadius: 12, padding: 16, gap: 10 },
   input: { color: '#eee', backgroundColor: '#111318', borderRadius: 8, padding: 10 },
+  archiveList: { maxHeight: 168 },
+  archiveRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    gap: 12,
+    paddingVertical: 6,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: '#262a34',
+  },
+  archiveName: { color: '#eee', fontSize: 13, flexShrink: 1 },
   modalRow: { flexDirection: 'row', justifyContent: 'flex-end', gap: 16 },
 });

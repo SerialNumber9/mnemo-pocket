@@ -16,12 +16,36 @@ export interface ArchiveFileSystem {
   readTextFile(path: string): Promise<string>;
 }
 
+/** One file reported by the native archive-directory listing. */
+export interface ArchiveFileEntry {
+  name: string;
+  size: number;
+  mtimeMs: number;
+}
+
+/** Absolute-path export entry shown in the import picker. */
+export interface ArchiveExport {
+  name: string;
+  path: string;
+  size: number;
+  mtimeMs: number;
+}
+
+/**
+ * Read-only listing surface for the archive directory. Kept separate from
+ * `ArchiveFileSystem` so existing fakes only implement what they use.
+ */
+export interface ArchiveListing {
+  listArchiveExports(subDir: string): Promise<ArchiveFileEntry[]>;
+}
+
 /** Methods added to the existing MnemoDevice native module (no new module). */
 interface NativeArchiveFsModule {
   fileExists(path: string): Promise<boolean>;
   makeDirs(path: string): Promise<void>;
   writeTextFile(path: string, contents: string): Promise<void>;
   readTextFile(path: string): Promise<string>;
+  listArchiveExports(subDir: string): Promise<ArchiveFileEntry[]>;
 }
 
 const nativeFs = NativeModules.MnemoDevice as Partial<NativeArchiveFsModule> | undefined;
@@ -45,6 +69,58 @@ export const nativeArchiveFileSystem: ArchiveFileSystem = {
     return nativeFs.readTextFile(path);
   },
 };
+
+/** Native-backed listing; fails closed with the same readable error as the FS. */
+export const nativeArchiveListing: ArchiveListing = {
+  async listArchiveExports(subDir) {
+    if (!nativeFs?.listArchiveExports) throw new Error('当前设备不支持记忆文件读写');
+    return nativeFs.listArchiveExports(subDir);
+  },
+};
+
+function isArchiveFileEntry(value: unknown): value is ArchiveFileEntry {
+  if (!value || typeof value !== 'object') return false;
+  const e = value as Record<string, unknown>;
+  return (
+    typeof e.name === 'string' &&
+    typeof e.size === 'number' &&
+    Number.isFinite(e.size) &&
+    typeof e.mtimeMs === 'number' &&
+    Number.isFinite(e.mtimeMs)
+  );
+}
+
+/**
+ * Lists `subDir` (e.g. `exports`) under the app-private files dir and resolves
+ * absolute paths, newest first (`mtimeMs` desc, then `name` desc).
+ *
+ * Sorting is repeated here even though the native side already sorts, so the
+ * UI contract holds with an injected fake and never depends on native order.
+ * A non-array or malformed native response is treated as an empty listing.
+ */
+export async function listArchiveExports(
+  modelsDir: string,
+  listing: ArchiveListing = nativeArchiveListing,
+): Promise<ArchiveExport[]> {
+  const dir = exportsDirFromModelsDir(modelsDir);
+  const raw: unknown = await listing.listArchiveExports('exports');
+  if (!Array.isArray(raw)) {
+    if (typeof __DEV__ !== 'undefined' && __DEV__) {
+      console.warn('listArchiveExports: native listing did not return an array');
+    }
+    return [];
+  }
+  const entries: ArchiveFileEntry[] = [];
+  for (const item of raw) {
+    if (isArchiveFileEntry(item)) entries.push(item);
+    else if (typeof __DEV__ !== 'undefined' && __DEV__) {
+      console.warn('listArchiveExports: skipping malformed entry', item);
+    }
+  }
+  return entries
+    .map(e => ({ name: e.name, path: `${dir}/${e.name}`, size: e.size, mtimeMs: e.mtimeMs }))
+    .sort((a, b) => (b.mtimeMs - a.mtimeMs) || (a.name < b.name ? 1 : a.name > b.name ? -1 : 0));
+}
 
 /** `<filesDir>/exports` — sibling of `modelsDir` (`<filesDir>/models`). */
 export function exportsDirFromModelsDir(modelsDir: string): string {
