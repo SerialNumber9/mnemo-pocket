@@ -167,15 +167,20 @@ Expo 的 background-task API 依赖 expo 运行时与 `expo-task-manager` 注册
 
 ## 5. 结论与下一步
 
-**结论：有条件可行。** 技术链路在 RN 0.89 本地源码中逐环成立（§2.1），三个未决条件：
+**结论：有条件可行。** 技术链路在 RN 0.89 本地源码中逐环成立（§2.1），未决条件：
 
-1. `androidx.work:work-runtime-ktx` 在 AGP 9.2.1 / Gradle 9.4.1 / compileSdk 37 组合下的
-   解析与 manifest 合并（本机无 SDK，须看 android.yml 的 `:app:assembleDebug`）。
-2. Worker→`startService(headless)` 在目标机型的后台启动限制表现（§2.5）。
-3. release 构建下 headless 起 JS 的端到端行为（§2.4 的 debug 陷阱绕开）。
+1. ~~依赖解析与 manifest 合并~~ **已验证**：android.yml run 48908337932（commit 69432d2）
+   completed/success，`androidx.work:work-runtime-ktx:2.9.1` 在 AGP 9.2.1 / Gradle 9.4.1 /
+   compileSdk 37 组合下解析通过，manifest 未报 InitializationProvider 冲突，Assemble debug APK
+   与 Upload 两步均 success（21 分钟）。
+2. Worker→`startService(headless)` 在目标机型的后台启动限制表现（§2.5）。**[未验证，第一优先级]**
+3. release 构建下 headless 起 JS 的端到端行为（§2.4 的 debug 陷阱绕开）。**[未验证]**
 
-### 真机验证清单（通过后才接线）
+### 真机验证清单（通过后才算接线完成）
 
+- [ ] **第一优先：`DreamWorker` 的 `startService(DreamHeadlessService)` 在 Android 8+ 后台
+      限制下是否真能起来**（可能抛 `IllegalStateException` 被静默吞掉，见 §6.1 末）。若不行，
+      走备选方案（`CoroutineWorker` + `setForeground` / `JobService`）。
 - [ ] `adb shell dumpsys jobscheduler | grep -A5 mnemo-dream`：周期任务已注册，next-run 合理。
 - [ ] `adb shell am force-stop com.mnemopocket` 后锁屏静置 ≥ 1 小时（充电），观察
       `adb logcat -s MnemoDreamWorker:V` 是否按期出现 "periodic tick"。
@@ -203,46 +208,86 @@ minSdk 14+ / compileSdk 34+，与本项目 minSdk 24 / compileSdk 37 兼容面�
 AGP 9.2.1 的兼容性未经本地验证，待 CI**；若 CI 失败可降级到 2.8.x 或改用 non-ktx 的
 `work-runtime`。
 
-### JS 侧接线示例（仅文档，不落地——避免与 rss-refresh 抢 AppContext）
+### JS 侧接线（已落地，见 §6.1）
 
-```ts
-// index.js 或独立模块，需在 bundle 加载早期执行：
-import { AppRegistry } from 'react-native';
-
-AppRegistry.registerHeadlessTask('MnemoDream', async (data) => {
-  // 注意：headless 进程里没有 React 组件树，AppProvider 的 store 全部不存在。
-  // 需要一条独立于 AppContext 的引导路径：openDB -> 建 stores -> 构造
-  // BackgroundDreamer（不带 model-swap hooks，见 §6）-> mutex.setPhase('background')
-  // -> dreamer.run(personaId, power) -> 结束返回。
-});
-```
+早期评估里的示例（在 `registerHeadlessTask` 里直接 `openDB`、不设开关）已被真实实现取代：
+注册常驻、执行由开关控制，且所有重依赖惰性 require。细节见 §6.1。
 
 ## 6. 安全边界（同时写进代码注释）
 
-- worker 与 headless 任务**绝不**读写记忆 DB、绝不加载 llama 模型：进程被拉起时模型文件
-  与内存不可控；且提炼的换载逻辑（`onPrepareBackgroundModel` / Tier 2/3 swap）依赖
-  AppContext 生命周期，headless 下不可用；强行加载还会破坏 `ResourceMutex` 的前后台
-  互斥语义。若未来落地 headless 提炼，也应只跑 Tier 1 的纯 JS/DB 部分。
-- 不做网络。
-- 本骨架默认不改变任何现有行为：`DreamWorker.doWork()` 只打一行日志并返回 success，
-  `DreamScheduler.schedule` 也**未被任何代码调用**（见下）。
+- **原生 worker / service**：绝不读写记忆 DB、绝不做网络访问。`DreamWorker` 只按开关决定是否
+  启动 `DreamHeadlessService`，`DreamHeadlessService` 只提供 `HeadlessJsTaskConfig`。
+- **JS headless 任务**（`src/platform/headlessDreamTask.ts`）：只在**情形 B**（App 运行时未在册）、
+  且依次通过 **开关 / 积压 / 模型 / 电量** 四道门之后，才加载**后台** GGUF，跑完一轮立即
+  `engine.unload()`。不做网络。
+- **情形 A（App 运行时在册）一律 no-op**：App 存活时 `AutoDreamScheduler` + `ForegroundDrain`
+  已在做同一件事，headless 再插一脚会在同一 DB 上出现两条提炼链、mutex 的 background holder
+  被两边反复进出。判别依据是 `getAppDreamRuntime() !== null`。
+- **共享 memory driver 不得 close**：`openMemoryCore()` 的 `memoryDriver` 是模块级缓存，同一
+  进程里 AppProvider 随后会拿到同一个 driver。情形 B 只 close 自己那条只读探测连接。
 
-## 7. 本次交付说明
+### 6.1 实现说明（分支 `shou/headless-dream`）
 
-- 新增 `android/app/src/main/java/com/mnemopocket/dream/DreamWorker.kt`（空 worker）与
-  `DreamScheduler.kt`（未被调用的调度入口）。
-- `android/app/build.gradle` 增加 `androidx.work:work-runtime-ktx:2.9.1`（依据见上）。
-- **未在 `MainApplication.onCreate` 接线**，有意的选择：本机无法验证 WorkManager 的
-  provider 初始化是否随 manifest 合并生效，`WorkManager.getInstance()` 若初始化失败会在
-  `Application.onCreate` 抛异常，等于每次启动都崩——对一个只打日志的空 worker 而言这个风险
-  完全不值。接线是一行事，等 §5 清单第一、三项在 CI/真机通过后执行：
+- **Task key / 注册**：`index.js` 里
+  `AppRegistry.registerHeadlessTask('MnemoDream', () => runHeadlessDreamTask)`。task provider
+  返回**函数**，native 调 `taskProvider()(data)`。注册常驻（无 service 触发就永不执行），执行受
+  `HEADLESS_DREAM_ENABLED` 控制。
+- **Service**：`android/app/src/main/java/com/mnemopocket/dream/DreamHeadlessService.kt`，继承
+  `com.facebook.react.HeadlessJsTaskService`（**不在 `jstasks` 包下**）；config 用
+  `com.facebook.react.jstasks.HeadlessJsTaskConfig` + `com.facebook.react.bridge.Arguments`。
+- **两层开关**：Kotlin `DreamScheduler.ENABLED = false` + JS
+  `HEADLESS_DREAM_ENABLED = false`（`src/platform/headlessDreamTask.ts`）。两者必须同时翻；
+  跨语言没有单一真源，这是已知代价。`MainApplication.onCreate` 里的
+  `if (DreamScheduler.ENABLED) DreamScheduler.schedule(this)` 是唯一调用点。
+- **10 分钟超时**：`HeadlessJsTaskConfig(..., 10 * 60_000L, true)`。默认 0 = 不超时，一次卡住的
+  提炼会永远摁住 React 实例。任务正常结束后进程仍留着 ReactHost，交给系统回收即可——这不是泄漏。
+- **`isAllowedInForeground` 必须是 `true`，不能是 `false`。** RN 的
+  `HeadlessJsTaskContext.startTask` 用 `check()`：App 处于 `RESUMED` 且 flag 为 false 时直接抛
+  `IllegalStateException`，且抛在 UI 线程 → **进程崩溃**，不是"任务被拦住"。前台不做重活完全
+  由 JS 的情形 A（注册表非空即 return）执行，native flag 在 RN 里是断言不是门。**把 flag 改成
+  false 会崩。**
+- **`WAKE_LOCK` 权限必须显式声明**：`HeadlessJsTaskService.startTask` 第一句就
+  `acquireWakeLockNow`，`PARTIAL_WAKE_LOCK` 直接 `acquire()`，无权限检查、无 catch；缺权限 →
+  `SecurityException` → 崩。`AndroidManifest.xml` 已显式写了
+  `<uses-permission android:name="android.permission.WAKE_LOCK" />`，不赌 work-runtime 的 AAR。
+- **情境 A/B 与闸门**（`src/platform/dreamRuntime.ts`）：`beginHeadlessRuntime()` 返回 finish 或
+  `null`。判定顺序写死在 `src/core/extraction/headlessDream.ts`：`disabled`（不碰闸门）→
+  取闸门（`null` 即 `already_running`，不释放别人的）→ `app_runtime_present` → 只读积压探测 →
+  模型门 → 电量门 → 跑一轮。取过闸门的路径都在 `finally` 释放。
+- **只读探测的 WAL 注意**：积压探测用 `open({ readOnly: true, failOnCreate: true })`，跑
+  `SELECT 1 FROM messages WHERE persona_id = ? AND extracted = 0 LIMIT 1`（参数是
+  `DEFAULT_PERSONA_ID`）。WAL 需要恢复时只读可能打不开——此时 `console.warn` 附错误原文并按
+  "无积压"返回；判定完立即 `db.close()`（只关这一条），再走 `openMemoryCore()`。
+- **电量门 fail-closed**：headless 直调 `NativeModules.MnemoDevice.getPowerState()`，抛错 / 缺
+  模块 / 返回值不合法（`charging` 非布尔或 `batteryLevel` 越界）一律当低电量。**刻意不用**
+  `getAndroidPowerState()`——它异常时返回"在充电、100%"。这与 App 里"读不到就当满电"的取舍
+  相反，是有意的：App 里用户在场、错误可感知可重试；headless 无人值守，放行等于没有电量门。
+- **惰性 require**：`index.js` 会 import `headlessDreamTask` 做注册，所以 op-sqlite /
+  llamaEngine / embedder / modelDownloadBridge 全在函数内部 require，且第一行就判开关；false 时
+  连 require 都不发生，App 冷启动不背这条依赖链。
+- **未验证项：`startService` 在 Android 8+ 可能被后台限制静默拦掉。** `DreamWorker` 捕获异常、
+  打 `startService blocked by background limits`、返回 success（不 retry，避免重试风暴）——
+  也就是说可能"安静地永远不工作"。这是真机验证第一项。备选方案（本支不实现）：改
+  `CoroutineWorker` + `setForeground`（进入前台服务允许名单）再 `startService`，或把 headless
+  逻辑搬进 `JobService`。
 
-  ```kotlin
-  // MainApplication.onCreate() 里加：
-  DreamScheduler.schedule(this)
-  ```
+### 6.2 仍未在设备侧验证（清单）
 
-- Kotlin 无本地测试（本机无 Android SDK），编译正确性依赖 android.yml 真编译；代码保持
-  最小 API 面（`Worker` / `WorkerParameters` / `PeriodicWorkRequestBuilder` /
-  `ExistingPeriodicWorkPolicy` / `WorkManager`），import 精确。
-- JS 侧零改动：测试维持 38 suites / 273 tests。
+- [ ] `startService` 在 Android 8+ 后台限制下是否真的能起来（第一优先级，可能静默失败）。
+- [ ] release 构建下 headless 起 JS 的端到端行为（§2.4 debug 陷阱）。
+- [ ] force-stop 后 tick → headless 任务执行 → 结束后进程回收。
+- [ ] headless 与 App 冷启动窄窗口：`waitForHeadlessRuntimeIdle(30_000)` 超时后两个引擎短暂
+      并存的表现。
+- [ ] Kotlin / manifest 真编译（由合并后 android.yml run 结论确认）。
+
+## 7. 交付说明
+
+早期骨架（空 worker、`DreamScheduler` 未被调用）已由本支接线：`DreamWorker` 在开关打开后
+`startService(DreamHeadlessService)`；`DreamScheduler.schedule()` 加了首行早退并在
+`MainApplication.onCreate` 接入调用点；`AndroidManifest.xml` 声明了 `WAKE_LOCK` 与
+`DreamHeadlessService`。默认仍全部关闭（两个开关都是 false），不改变任何现有行为。
+
+- Kotlin 无本地测试（本机无 Android SDK），编译正确性依赖 android.yml 真编译。
+- JS 侧新增 2 个 suite（`headlessDream.test.ts`、`dreamRuntime.test.ts`），全套 49 suites /
+  400 tests 全绿（基线 570d749 为 46 suites / 372 tests）。
+- 禁止改动的文件（`dreamer.ts`、`resourceMutex.ts`、schema 等）均未改。

@@ -1,6 +1,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- HeadlessJsTaskService.startTask acquires a PARTIAL_WAKE_LOCK without a
+         permission check; without this the acquire throws SecurityException on
+         the main thread. Do not rely on work-runtime's merged manifest. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <application
       android:name=".MainApplication"
@@ -23,5 +27,8 @@
             <category android:name="android.intent.category.LAUNCHER" />
         </intent-filter>
       </activity>
+      <service
+        android:name=".dream.DreamHeadlessService"
+        android:exported="false" />
     </application>
 </manifest>

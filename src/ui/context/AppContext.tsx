@@ -25,6 +25,7 @@ import {
 } from '../../platform/engineBinding';
 import { createEmbedderFn, disposeEmbedder, Embedder, loadEmbedderIfPresent } from '../../platform/embedder';
 import { LlamaEngine } from '../../platform/llamaEngine';
+import { registerAppDreamRuntime, waitForHeadlessRuntimeIdle } from '../../platform/dreamRuntime';
 import { nativeDownloadBridge } from '../../platform/modelDownloadBridge';
 import { ModelDownloadCoordinator, allDownloadableModels, type DownloadState } from '../../platform/modelDownload';
 import { openMemoryCore } from '../../platform/opSqliteDriver';
@@ -438,6 +439,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     mountedRef.current = true;
     let alive = true;
     let unsubscribeDownloads: (() => void) | null = null;
+    // Clears this provider's App-runtime registration on unmount; non-null only
+    // once the stores exist and the headless path should stand down (case A).
+    let unregisterAppRuntime: (() => void) | null = null;
     (async () => {
       const dev = await getAndroidDeviceInfo();
       if (!alive) return;
@@ -497,6 +501,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
       // Bind the initially recommended/overridden tier's model, if installed.
       // A successful binding also (re)builds the background swap hooks.
+      //
+      // Narrow race: a headless dream may have started just before this process
+      // mounted the UI and be holding the engine. Wait (bounded) for it to
+      // finish before loading a second engine; on timeout we continue anyway —
+      // a brief overlap beats an App that never opens.
+      await waitForHeadlessRuntimeIdle(30_000);
+      if (!alive) return;
       await applyTierBinding(tierOverrideRef.current);
 
       try {
@@ -631,6 +642,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         });
         orchestratorRef.current = orchestrator;
         setStores({ personas, messages: msgStore, facts, episodic, triggers, dreamer, orchestrator });
+        // Stores are live: tell headless ticks to stand down (case A). The
+        // registration is permanent for this provider's lifetime; only the
+        // cleanup below removes it.
+        unregisterAppRuntime = registerAppDreamRuntime({ kind: 'app' });
       } catch {
         // Fallback for non-native environments (e.g. Jest render test)
       } finally {
@@ -655,6 +670,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return () => {
       alive = false;
       mountedRef.current = false;
+      unregisterAppRuntime?.();
+      unregisterAppRuntime = null;
       unsubscribeDownloads?.();
       unsubscribeDownloads = null;
       appSub.remove();
