@@ -2,7 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import { AppState } from 'react-native';
 import { EMBEDDER_RSS_BYTES, isMemoryHealthy, profileDevice, TIERS, type DeviceTier, type TierProfile } from '../../core/device/tiers';
 import { AutoDreamScheduler } from '../../core/extraction/autoDream';
-import { BackgroundDreamer, type DreamReport } from '../../core/extraction/dreamer';
+import { BackgroundDreamer, EMPTY_REPORT, type DreamReport } from '../../core/extraction/dreamer';
 import { ForegroundDrain } from '../../core/extraction/foregroundDrain';
 import type { InferenceEngine } from '../../core/inference/InferenceEngine';
 import { MockInferenceEngine } from '../../core/inference/mockEngine';
@@ -135,6 +135,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   // Latest AppState phase, so a sampler created while the app is already
   // backgrounded starts paused instead of sampling in the background.
   const appPhaseRef = useRef<string>('active');
+  // Mirrors `!useRealEngine` for the schedulers. They are built once per init
+  // and must ask at tick time whether the demo engine is currently bound — a
+  // model download can rebind after they were constructed. A ref keeps them
+  // reading the freshest value without being rebuilt.
+  const mockEngineRef = useRef(!useRealEngine);
+  useEffect(() => {
+    mockEngineRef.current = !useRealEngine;
+  }, [useRealEngine]);
 
   const recommendedTier = useMemo<DeviceTier>(
     () => (device ? profileDevice(device).tier : 2),
@@ -595,6 +603,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           dreamer,
           getPowerState: getAndroidPowerState,
           getPersonaId: () => personaIdRef.current,
+          isMockEngine: () => mockEngineRef.current,
           stopInFlight: () => {
             engine.stop().catch(() => undefined);
           },
@@ -609,6 +618,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         foregroundDrainRef.current = new ForegroundDrain({
           dreamer,
           getPersonaId: () => personaIdRef.current,
+          isMockEngine: () => mockEngineRef.current,
           hasBacklog: async () => {
             const rows = await msgStore.listUnextracted(DEFAULT_PERSONA_ID, 1);
             return rows.length > 0;
@@ -681,13 +691,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (stores) refreshState();
   }, [stores, refreshState]);
 
-  const runDreamNow = useCallback(async () => {
+  const runDreamNow = useCallback(async (): Promise<DreamReport | null> => {
     if (!stores) return null;
+    // Demo/mock engine: never extract. The mock's JSON branch returns
+    // heuristic keyword guesses, which would enter the memory graph as real
+    // facts before a real model ever runs. Return the canonical empty report
+    // with a dedicated reason so the caller can distinguish this from
+    // "no_messages"; the ChatScreen copy for `mock_engine` is a later batch.
+    if (!useRealEngine) {
+      const skipped: DreamReport = { ...EMPTY_REPORT, skippedReason: 'mock_engine' };
+      return skipped;
+    }
     const power = await getAndroidPowerState();
     const report = await stores.dreamer.run(DEFAULT_PERSONA_ID, power, { force: true });
     await refreshState();
     return report;
-  }, [stores, refreshState]);
+  }, [stores, refreshState, useRealEngine]);
 
   const memoryHealthy = !memoryWarning && (!device || isMemoryHealthy(device, device.rssBytes, embedderRssBytes));
 

@@ -32,6 +32,14 @@ export interface AutoDreamDeps {
   getPowerState: () => Promise<PowerState>;
   /** Persona to extract for; null when the app has not loaded one yet. */
   getPersonaId: () => string | null;
+  /**
+   * True while the demo/mock engine is the active inference target. The mock's
+   * JSON branch emits keyword-guessed facts, so an automatic cycle must never
+   * run under it: those guesses would be persisted as real memories and later
+   * look "already known" to a real model's conflict resolution. Deciding this
+   * here keeps `BackgroundDreamer` unaware of which engine is bound.
+   */
+  isMockEngine: () => boolean;
   /** Abort any in-flight generation so a returning user gets the engine back. */
   stopInFlight?: () => void;
   logError?: (message: string, error: unknown) => void;
@@ -50,6 +58,13 @@ export interface AutoDreamDeps {
 /** What one tick achieved, used to decide whether and when to re-arm. */
 type TickOutcome = 'skipped' | 'completed' | 'aborted';
 
+/**
+ * Why the last automatic tick skipped. Diagnostic only: every skip re-arms with
+ * the same exponential backoff, and none of these reach DreamReport because the
+ * automatic path produces no report when it does not run the dreamer.
+ */
+export type TickSkipReason = 'mock_engine' | 'no_persona' | 'mutex_denied' | 'error';
+
 export class AutoDreamScheduler {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private phase: AutoDreamPhase = 'active';
@@ -66,6 +81,8 @@ export class AutoDreamScheduler {
   private retryDelayMs: number;
   /** Completed cycles in the current background session. */
   private cycleCount = 0;
+  /** Why the most recent tick skipped, or null after a completed cycle. */
+  private lastSkip: TickSkipReason | null = null;
 
   constructor(private deps: AutoDreamDeps) {
     this.graceMs = deps.graceMs ?? BACKGROUND_GRACE_MS;
@@ -76,6 +93,15 @@ export class AutoDreamScheduler {
     this.retryDelayMs = this.minRetryMs;
     this.logError =
       deps.logError ?? ((message, error) => console.warn(message, error));
+  }
+
+  /**
+   * Diagnostic: why the most recent tick skipped, or null after a completed
+   * cycle. Not part of the scheduling contract; exposed so tests and logs can
+   * tell a mock-engine skip from a battery/persona one.
+   */
+  get lastSkipReason(): TickSkipReason | null {
+    return this.lastSkip;
   }
 
   /** Feed this the same AppState events that drive ResourceMutex.setPhase. */
@@ -129,27 +155,40 @@ export class AutoDreamScheduler {
     let outcome: TickOutcome = 'aborted';
     let report: DreamReport | null = null;
     try {
+      // Cheapest check first: under the demo/mock engine an automatic cycle
+      // would persist heuristic keyword guesses as facts, so skip before
+      // touching the battery or the mutex. The skipped-tick backoff below is
+      // unchanged, so a real model downloaded later still gets its cycles.
+      if (this.deps.isMockEngine()) {
+        this.lastSkip = 'mock_engine';
+        outcome = 'skipped';
+        return;
+      }
       const power = await this.deps.getPowerState();
       // Re-check after the async read: the app may have returned to the
       // foreground while we were asking for the battery state.
       if (this.disposed || this.phase !== 'background') return;
       const personaId = this.deps.getPersonaId();
       if (!personaId) {
+        this.lastSkip = 'no_persona';
         outcome = 'skipped';
         return;
       }
       // Reuse the dreamer's mutex gate (grace + charging/battery). Calling run
       // without `force` keeps the automatic path on the spec's background rules.
       if (!this.deps.mutex.canRunBackground(power)) {
+        this.lastSkip = 'mutex_denied';
         outcome = 'skipped';
         return;
       }
       report = await this.deps.dreamer.run(personaId, power);
+      this.lastSkip = null;
       outcome = 'completed';
     } catch (error) {
       // Never surface to React: background failures are best-effort. Treat the
       // failure like a skip so the next backoff tick can try again.
       this.logError('[autoDream] automatic background extraction failed', error);
+      this.lastSkip = 'error';
       outcome = 'skipped';
     } finally {
       this.running = false;
