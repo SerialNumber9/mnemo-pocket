@@ -1,9 +1,14 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { posix } from 'node:path';
 
 // Match repository paths, not device paths, globs or rev:path citations.
 const projectDir = /^(?:src|__tests__|android|docs|scripts|\.github)\//;
 const rootFile =
   /^(?:[\w.-]+\.json|[\w.-]+\.config\.js|index\.js|App\.tsx|README\.md|LICENSE|\.(?:gitignore|watchmanconfig|eslintrc\.js|prettierrc\.js))$/;
+const ALLOWED_MISSING = new Set([
+  // Git ignores this local signing file. Gradle also accepts MNEMO_* env vars.
+  'android/keystore.properties',
+]);
 const reference =
   /([\w@./\\-]+\.(?:tsx?|kt|js)):(\d+(?:-\d+)?(?:, *\d+(?:-\d+)?)*)/g;
 const margin = 3;
@@ -49,16 +54,22 @@ function identifiers(sentence, source) {
   return candidates.filter(n => known.has(n));
 }
 
+const docs = ['.', 'docs'].flatMap(dir =>
+  readdirSync(dir, { withFileTypes: true })
+    .filter(entry => entry.isFile() && entry.name.endsWith('.md'))
+    .map(entry => posix.join(dir, entry.name)),
+);
+
 let paths = 0;
 let checked = 0;
-for (const doc of readdirSync('docs').filter(f => f.endsWith('.md'))) {
-  const lines = readFileSync('docs/' + doc, 'utf8').split(/\r?\n/);
+for (const doc of docs) {
+  const lines = readFileSync(doc, 'utf8').split(/\r?\n/);
   for (const [index, line] of lines.entries()) {
-    const at = 'docs/' + doc + ':' + (index + 1);
+    const at = doc + ':' + (index + 1);
     for (const [, raw] of line.matchAll(/`([^`]+)`/g)) {
       const path = raw.replaceAll('\\', '/').replace(/^\.\//, '');
       if (!projectDir.test(path) && !rootFile.test(path)) continue;
-      if (/[:*?<>|]/.test(path)) continue;
+      if (/[:*?<>|]/.test(path) || ALLOWED_MISSING.has(path)) continue;
       paths++;
       if (path.split('/').includes('..') || !existsSync(path)) {
         console.error('FAIL', at, 'missing path:', raw);
@@ -107,6 +118,6 @@ for (const doc of readdirSync('docs').filter(f => f.endsWith('.md'))) {
 }
 console.log('Checked', paths, 'paths and', checked, 'line references.');
 if (!paths) {
-  console.error('FAIL no repository paths found in docs/*.md');
+  console.error('FAIL no repository paths found in *.md or docs/*.md');
   process.exitCode = 1;
 }

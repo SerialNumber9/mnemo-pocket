@@ -117,7 +117,7 @@ npm run android
 
 也可以直接用 Android Studio 打开 `android/` 目录构建运行。
 
-release 构建需要签名：在 `android/keystore.properties` 填写 `storeFile` / `storePassword` / `keyAlias` / `keyPassword`，或设置 `MNEMO_KEYSTORE_FILE`、`MNEMO_KEYSTORE_PASSWORD`、`MNEMO_KEY_ALIAS`、`MNEMO_KEY_PASSWORD` 环境变量。构建会按 ABI 拆分 APK，并额外产出一个 universal APK；缺少签名配置时 release 构建会直接失败，不会回退到 debug keystore。
+release 构建需要签名：在 `android/keystore.properties`（该文件不入库，需在本地自行创建）中填写 `storeFile` / `storePassword` / `keyAlias` / `keyPassword`，或设置 `MNEMO_KEYSTORE_FILE`、`MNEMO_KEYSTORE_PASSWORD`、`MNEMO_KEY_ALIAS`、`MNEMO_KEY_PASSWORD` 环境变量。构建会按 ABI 拆分 APK，并额外产出一个 universal APK；缺少签名配置时 release 构建会直接失败，不会回退到 debug keystore。
 
 ## 测试与检查
 
