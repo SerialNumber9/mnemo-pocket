@@ -3,6 +3,7 @@ import { AppState } from 'react-native';
 import { EMBEDDER_RSS_BYTES, isMemoryHealthy, profileDevice, TIERS, type DeviceTier, type TierProfile } from '../../core/device/tiers';
 import { AutoDreamScheduler } from '../../core/extraction/autoDream';
 import { BackgroundDreamer, type DreamReport } from '../../core/extraction/dreamer';
+import { ForegroundDrain } from '../../core/extraction/foregroundDrain';
 import type { InferenceEngine } from '../../core/inference/InferenceEngine';
 import { MockInferenceEngine } from '../../core/inference/mockEngine';
 import { SwitchingInferenceEngine } from '../../core/inference/switchingEngine';
@@ -124,6 +125,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [persona]);
 
   const autoDreamRef = useRef<AutoDreamScheduler | null>(null);
+  // Catches up the extraction backlog when the user returns to the foreground:
+  // a process that never survives the background grace period would otherwise
+  // never drain it. Shares the dreamer instance and the AppState listener.
+  const foregroundDrainRef = useRef<ForegroundDrain | null>(null);
   // Refreshes `device.rssBytes` while the app is in the foreground. Created
   // once the startup device snapshot exists; disposed with the provider.
   const rssSamplerRef = useRef<RssSampler | null>(null);
@@ -597,6 +602,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             if (__DEV__) console.warn(message, error);
           },
         });
+        // Foreground catch-up: one forced cycle per return-to-foreground when a
+        // backlog exists, behind a 5-minute rate gate. Shares the dreamer above,
+        // so it inherits the mutex's foreground/background exclusion.
+        foregroundDrainRef.current?.dispose();
+        foregroundDrainRef.current = new ForegroundDrain({
+          dreamer,
+          getPersonaId: () => personaIdRef.current,
+          hasBacklog: async () => {
+            const rows = await msgStore.listUnextracted(DEFAULT_PERSONA_ID, 1);
+            return rows.length > 0;
+          },
+          isForegroundBusy: () => orchestratorRef.current?.isGenerating ?? false,
+          getPowerState: getAndroidPowerState,
+          logError: (message, error) => {
+            if (__DEV__) console.warn(message, error);
+          },
+        });
         orchestratorRef.current = orchestrator;
         setStores({ personas, messages: msgStore, facts, episodic, triggers, dreamer, orchestrator });
       } catch {
@@ -610,6 +632,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       appPhaseRef.current = s;
       mutex.setPhase(s === 'active' ? 'active' : s === 'background' ? 'background' : 'inactive');
       autoDreamRef.current?.handleAppState(s);
+      foregroundDrainRef.current?.handleAppState(s);
       rssSamplerRef.current?.handleAppState(s);
     });
     const trimUnsub = subscribeTrimMemory(() => {
@@ -628,6 +651,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       trimUnsub();
       autoDreamRef.current?.dispose();
       autoDreamRef.current = null;
+      foregroundDrainRef.current?.dispose();
+      foregroundDrainRef.current = null;
       rssSamplerRef.current?.dispose();
       rssSamplerRef.current = null;
       coordinatorRef.current?.dispose();
