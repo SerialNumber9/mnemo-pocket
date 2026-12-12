@@ -2,9 +2,27 @@ import { NativeEventEmitter, NativeModules } from 'react-native';
 import type { DeviceInfo } from '../core/device/tiers';
 import type { PowerState } from '../core/runtime/resourceMutex';
 
+export type RssSource = 'activity_manager' | 'debug_pss' | 'none';
+
+export interface RssReading {
+  bytes: number;
+  source: RssSource;
+}
+
+export const RSS_SOURCE_LABELS: Record<RssSource, string> = {
+  activity_manager: '系统统计',
+  debug_pss: '调试接口',
+  none: '未知',
+};
+
+export function normalizeRssSource(v: unknown): RssSource {
+  return v === 'activity_manager' || v === 'debug_pss' ? v : 'none';
+}
+
 export interface AndroidDeviceSnapshot extends DeviceInfo {
   availRamBytes: number;
   rssBytes: number;
+  rssSource?: RssSource;
   modelsDir: string;
   snapshotsDir: string;
 }
@@ -28,22 +46,20 @@ const nativeMod = NativeModules.MnemoDevice as
       getDeviceInfo(): Promise<AndroidDeviceSnapshot>;
       getPowerState(): Promise<PowerState>;
       getFreeSpace?(path: string): Promise<number>;
+      getRssReading?(): Promise<RssReading>;
       getProcessRss?(): Promise<number>;
       getRssBytes?(): Promise<number>;
     }
   | undefined;
 
-function validRssBytes(bytes: unknown): number | null {
-  return typeof bytes === 'number' && Number.isFinite(bytes) && bytes > 0 ? bytes : null;
-}
-
 export async function getAndroidDeviceInfo(): Promise<AndroidDeviceSnapshot> {
-  if (!nativeMod?.getDeviceInfo) return FALLBACK;
+  let snapshot: AndroidDeviceSnapshot;
   try {
-    return await nativeMod.getDeviceInfo();
+    snapshot = (await nativeMod?.getDeviceInfo?.()) ?? FALLBACK;
   } catch {
-    return FALLBACK;
+    snapshot = FALLBACK;
   }
+  return { ...snapshot, rssSource: normalizeRssSource(snapshot.rssSource) };
 }
 
 export async function getAndroidPowerState(): Promise<PowerState> {
@@ -74,22 +90,35 @@ export async function getFreeDiskBytes(path: string): Promise<number | null> {
   }
 }
 
+function validRssReading(bytes: unknown, source?: unknown): RssReading | null {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return null;
+  return { bytes, source: normalizeRssSource(source) };
+}
+
 /**
- * Current process RSS in bytes, for the periodic foreground sampler.
+ * Read bytes and source from a single probe for the foreground sampler.
  *
  * Native code already handles the Debug fallback. Try older entry points only
  * when the newer one is missing, so a failed sample stays unknown and the
  * sampler keeps its previous value.
  */
-export async function getAndroidRssBytes(): Promise<number | null> {
+export async function getAndroidRssReading(): Promise<RssReading | null> {
   try {
-    if (nativeMod?.getProcessRss) return validRssBytes(await nativeMod.getProcessRss());
-    if (nativeMod?.getRssBytes) return validRssBytes(await nativeMod.getRssBytes());
+    if (nativeMod?.getRssReading) {
+      const { bytes, source } = await nativeMod.getRssReading();
+      return validRssReading(bytes, source);
+    }
+    if (nativeMod?.getProcessRss) return validRssReading(await nativeMod.getProcessRss());
+    if (nativeMod?.getRssBytes) return validRssReading(await nativeMod.getRssBytes());
     const snapshot = await nativeMod?.getDeviceInfo?.();
-    return validRssBytes(snapshot?.rssBytes);
+    return validRssReading(snapshot?.rssBytes, snapshot?.rssSource);
   } catch {
     return null;
   }
+}
+
+export async function getAndroidRssBytes(): Promise<number | null> {
+  return (await getAndroidRssReading())?.bytes ?? null;
 }
 
 export function subscribeTrimMemory(cb: (level: number) => void): () => void {

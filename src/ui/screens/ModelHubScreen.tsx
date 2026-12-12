@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { modelRepo, TIERS, type DeviceTier, type DownloadableModel } from '../../core/device/tiers';
+import { RSS_SOURCE_LABELS, type RssSource } from '../../platform/androidDevice';
 import { EMBEDDING_MODEL, hfDownloadUrl, runBenchmark, type BenchmarkResult } from '../../platform/modelManager';
 import {
   allDownloadableModels,
@@ -12,8 +13,10 @@ import { useApp } from '../context/AppContext';
 const GB = 1024 ** 3;
 const MB = 1024 ** 2;
 
-function formatRss(bytes: number): string {
-  return Number.isFinite(bytes) && bytes > 0 ? `${(bytes / MB).toFixed(0)} MB` : '未知';
+function formatRss(bytes: number, source?: RssSource): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '未知';
+  const value = `${(bytes / MB).toFixed(0)} MB`;
+  return source && source !== 'none' ? `${value} · ${RSS_SOURCE_LABELS[source]}` : value;
 }
 
 function statusLabel(model: DownloadableModel, state: DownloadState | undefined, installed: boolean) {
@@ -77,7 +80,7 @@ export function ModelHubScreen() {
         <Text style={styles.title}>本机硬件画像 (Android)</Text>
         <Text style={styles.meta}>
           物理内存：{device ? `${(device.totalRamBytes / GB).toFixed(1)} GB` : '检测中…'} · 当前 RSS：
-          {device ? formatRss(device.rssBytes) : '—'}
+          {device ? formatRss(device.rssBytes, device.rssSource) : '—'}
         </Text>
         <Text style={styles.meta}>
           GPU 加速 (Vulkan)：{device?.gpuAccel ? '支持' : '未启用'} · 推荐档位：Tier-{recommendedTier}
