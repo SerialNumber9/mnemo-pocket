@@ -269,6 +269,110 @@ describe('ModelDownloadCoordinator cancellation and resume', () => {
     coord.dispose();
   });
 
+  it('can retry when the native download resolves after cancellation', async () => {
+    const bridge = new ControlledBridge();
+    const pending = bridge.queuePending();
+    const coord = setup(bridge);
+
+    const first = coord.start(model);
+    const event = doneEvent(bridge.downloads[0]);
+    coord.registerNativeId(model.id, event.downloadId);
+    await coord.cancel(model.id);
+    pending.resolve(event);
+    await first;
+
+    expect(bridge.canceled).toEqual([event.downloadId]);
+    expect(coord.statesById[model.id].status).toBe('cancelled');
+    expect(bridge.listModels).not.toHaveBeenCalled();
+
+    await coord.start(model);
+    expect(bridge.downloads).toHaveLength(2);
+    expect(coord.statesById[model.id].status).toBe('done');
+    coord.dispose();
+  });
+
+  it('can redownload immediately after deleting an active download', async () => {
+    const bridge = new ControlledBridge();
+    const pending = bridge.queuePending();
+    const retry = bridge.queuePending();
+    const coord = setup(bridge);
+
+    const first = coord.start(model);
+    await coord.delete(model);
+    const second = coord.start(model);
+    expect(bridge.downloads).toHaveLength(2);
+    expect(coord.statesById[model.id].status).toBe('downloading');
+
+    // The deleted request must not finish the new download.
+    pending.resolve(doneEvent(bridge.downloads[0], { downloadId: 'deleted' }));
+    await first;
+    expect(bridge.canceled).toEqual(['deleted']);
+    expect(coord.statesById[model.id].status).toBe('downloading');
+
+    retry.resolve(doneEvent(bridge.downloads[1]));
+    await second;
+    expect(coord.statesById[model.id].status).toBe('done');
+    coord.dispose();
+  });
+
+  it('cancels immediately and forwards the id when the native promise resolves', async () => {
+    const bridge = new ControlledBridge();
+    const pending = bridge.queuePending();
+    const coord = setup(bridge);
+
+    const running = coord.start(model);
+    const cancelling = coord.cancel(model.id);
+    expect(coord.statesById[model.id].status).toBe('cancelled');
+    await cancelling;
+    expect(bridge.canceled).toEqual([]);
+
+    pending.resolve(doneEvent(bridge.downloads[0], { downloadId: 'late' }));
+    await running;
+    expect(bridge.canceled).toEqual(['late']);
+    expect(coord.statesById[model.id].status).toBe('cancelled');
+    coord.dispose();
+  });
+
+  it('forwards cancellation only once when progress supplies the id first', async () => {
+    const bridge = new ControlledBridge();
+    const pending = bridge.queuePending();
+    const coord = setup(bridge);
+
+    const running = coord.start(model);
+    await coord.cancel(model.id);
+    const event = doneEvent(bridge.downloads[0]);
+    bridge.emit({ ...event, status: 'downloading', receivedBytes: 1 });
+    expect(bridge.canceled).toEqual([event.downloadId]);
+    expect(coord.statesById[model.id].receivedBytes).toBe(0);
+
+    coord.registerNativeId(model.id, event.downloadId);
+    await coord.cancel(model.id);
+    pending.resolve(event);
+    await running;
+    expect(bridge.canceled).toEqual([event.downloadId]);
+    expect(coord.statesById[model.id].status).toBe('cancelled');
+    coord.dispose();
+  });
+
+  it('can cancel during the disk probe and retry without starting the old request', async () => {
+    const bridge = Object.assign(new ControlledBridge(), {
+      getFreeDiskBytes: async () => null,
+    });
+    const coord = setup(bridge);
+
+    const first = coord.start(model);
+    await coord.cancel(model.id);
+    expect(coord.statesById[model.id].status).toBe('cancelled');
+    await first;
+    expect(bridge.downloads).toHaveLength(0);
+
+    await coord.start(model);
+    expect(bridge.downloads).toHaveLength(1);
+    expect(bridge.canceled).toEqual([]);
+    expect(coord.statesById[model.id].status).toBe('done');
+    coord.dispose();
+  });
+
   it('ignores cancel for an idle model and tolerates an unknown native id', async () => {
     const bridge = new ControlledBridge();
     const coord = setup(bridge);
