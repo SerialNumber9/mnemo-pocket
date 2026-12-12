@@ -255,8 +255,8 @@ AGP 9.2.1 的兼容性未经本地验证，待 CI**；若 CI 失败可降级到 
   取闸门（`null` 即 `already_running`，不释放别人的）→ `app_runtime_present` → 只读积压探测 →
   模型门 → 电量门 → 跑一轮。取过闸门的路径都在 `finally` 释放。
 - **只读探测的 WAL 注意**：积压探测用 `open({ readOnly: true, failOnCreate: true })`，跑
-  `SELECT 1 FROM messages WHERE persona_id = ? AND extracted = 0 LIMIT 1`（参数是
-  `DEFAULT_PERSONA_ID`）。WAL 需要恢复时只读可能打不开——此时 `console.warn` 附错误原文并按
+  `SELECT 1 FROM messages WHERE persona_id = ? AND extracted = 0 LIMIT 1`（参数是 headless 固定
+  使用的默认 persona id，见 §6.2.1）。WAL 需要恢复时只读可能打不开——此时 `console.warn` 附错误原文并按
   "无积压"返回；判定完立即 `db.close()`（只关这一条），再走 `openMemoryCore()`。
 - **电量门 fail-closed**：headless 直调 `NativeModules.MnemoDevice.getPowerState()`，抛错 / 缺
   模块 / 返回值不合法（`charging` 非布尔或 `batteryLevel` 越界）一律当低电量。**刻意不用**
@@ -279,6 +279,21 @@ AGP 9.2.1 的兼容性未经本地验证，待 CI**；若 CI 失败可降级到 
 - [ ] headless 与 App 冷启动窄窗口：`waitForHeadlessRuntimeIdle(30_000)` 超时后两个引擎短暂
       并存的表现。
 - [ ] Kotlin / manifest 真编译（由合并后 android.yml run 结论确认）。
+
+### 6.2.1 已知限制：headless 只覆盖默认 persona
+
+进程被杀后的 headless 抽取（情形 B）**固定使用默认 persona**，不读取当前 active persona：
+
+- headless 跑在一个全新进程里，没有 UI、没有 AppContext，也就没有"当前 persona"这个概念。
+  `src/platform/headlessDreamTask.ts` 的积压探测（`messages WHERE persona_id = ?`）和
+  `dreamer.run(...)` 都以该默认 id 为参数，`src/core/extraction/headlessDream.ts` 不感知 persona。
+- 因此非默认 persona 的对话积压不会在 headless 周期里被消化。
+
+**这是有意的，不是遗漏。** 给 headless 引入"读 active persona"意味着它要打开 DB 读
+`app_settings`、还要处理"记录的 persona 已不存在"的回退，收益却仅是让一个无人值守的周期
+多覆盖几个 persona；而正确的接管点本来就在前台：用户切回 App 时，`ForegroundDrain` 按
+**active persona**（`personaIdRef.current`）探测积压并在下一次回复/回前台时补跑。默认 persona
+之外的积压不会丢失，只是推迟到下次前台返回。
 
 ## 7. 交付说明
 

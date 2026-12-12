@@ -40,6 +40,8 @@ function runtime(overrides: Partial<AppRuntime> = {}): AppRuntime {
     ready: true,
     usingMockEngine: true,
     persona: null,
+    activePersonaId: 'default_aki',
+    personas: [],
     messages: [],
     validFacts: [],
     device: {
@@ -82,6 +84,7 @@ function runtime(overrides: Partial<AppRuntime> = {}): AppRuntime {
     setTierOverride: noop,
     refreshState: async () => undefined,
     runDreamNow: async () => null,
+    switchPersona: async () => ({ ok: false as const, reason: 'not_ready' as const }),
     downloads: null,
     downloadStates: {},
     mutex: new ResourceMutex(),

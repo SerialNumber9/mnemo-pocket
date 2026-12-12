@@ -10,7 +10,7 @@ import {
   View,
 } from 'react-native';
 import type { Message } from '../../core/memory/messageStore';
-import { DEFAULT_PERSONA_ID, moodLabelFromValence } from '../../core/memory/personaStore';
+import { moodLabelFromValence } from '../../core/memory/personaStore';
 import { TriggerStore, type ProactiveTrigger } from '../../core/memory/triggerStore';
 import { SendStoppedError } from '../../core/orchestrator/chatOrchestrator';
 import { useApp } from '../context/AppContext';
@@ -41,7 +41,7 @@ interface SendFailure {
 }
 
 export function ChatScreen() {
-  const { persona, messages, memoryHealthy, orchestrator, refreshState, runDreamNow, facts } = useApp();
+  const { persona, activePersonaId, messages, memoryHealthy, orchestrator, refreshState, runDreamNow, facts } = useApp();
   const [input, setInput] = useState('');
   const [streaming, setStreaming] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -71,17 +71,19 @@ export function ChatScreen() {
   const handledTriggerIds = useRef<Set<string>>(new Set());
 
   const refreshTriggers = useCallback(async () => {
-    if (!triggerStore) {
+    // Not ready yet (or no active persona resolved): nothing to look up. The
+    // next refreshState after startup re-runs this via the messages effect.
+    if (!triggerStore || !activePersonaId) {
       setActiveTrigger(null);
       return;
     }
     try {
-      const due = await triggerStore.listDueReady(DEFAULT_PERSONA_ID);
+      const due = await triggerStore.listDueReady(activePersonaId);
       setActiveTrigger(due.find(t => !handledTriggerIds.current.has(t.id)) ?? null);
     } catch {
       // A transient read failure should not clear a card the user is reading.
     }
-  }, [triggerStore]);
+  }, [triggerStore, activePersonaId]);
 
   // Runs on mount and whenever messages change, i.e. after every refreshState
   // (send, regenerate, edit, dream) and on the next foreground state refresh.

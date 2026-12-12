@@ -358,9 +358,17 @@ export class ChatOrchestrator {
       estimateTokens,
     );
 
-    // 2. Try loading Zone A KV snapshot on cold start
-    if (engine.loaded && this.kvWarmPersonaId !== personaId && persona.kvSnapshotPath) {
-      await engine.loadSession(persona.kvSnapshotPath).catch(() => undefined);
+    // 2. Isolate KV state for this persona and load its Zone A snapshot, if any
+    if (engine.loaded && this.kvWarmPersonaId !== personaId) {
+      // Clear first: when the target persona has no snapshot the load below is
+      // skipped, and without this the engine would keep the previous persona's
+      // KV context and silently continue from it.
+      await engine.clearCache?.().catch(() => undefined);
+      if (persona.kvSnapshotPath) {
+        await engine.loadSession(persona.kvSnapshotPath).catch(() => undefined);
+      }
+      // Set even when clear/load failed: a broken snapshot must not make every
+      // following reply clear the cache again (that would kill Zone A warm-up).
       this.kvWarmPersonaId = personaId;
     }
 

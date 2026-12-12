@@ -10,7 +10,7 @@ import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
 import { AppProvider, useApp, type AppRuntime } from '../src/ui/context/AppContext';
 import { EMBEDDER_RSS_BYTES, EMBEDDING_MODEL } from '../src/core/device/tiers';
-import type { SqlDriver } from '../src/core/db/SqlDriver';
+import type { Row, SqlDriver } from '../src/core/db/SqlDriver';
 
 const GB = 1024 ** 3;
 const MODELS_DIR = '/data/user/0/com.mnemopocket/files/models';
@@ -90,6 +90,24 @@ jest.mock('../src/platform/embedder', () => {
   return { ...actual, Embedder: FakeEmbedder };
 });
 
+
+/** Minimal persona row so resolveActivePersona sees a valid active persona. */
+function defaultPersonaRow(): Row {
+  return {
+    id: 'default_aki',
+    name: 'Aki',
+    base_system_prompt: 'prompt',
+    lora_path: null,
+    kv_snapshot_path: null,
+    intimacy: 0,
+    trust: 0,
+    mood_valence: 0,
+    energy_level: 1,
+    unresolved_thought: null,
+    updated_at: 1,
+  };
+}
+
 const mockOpenMemoryCore = jest.fn(async (): Promise<SqlDriver> => {
   const driver: SqlDriver = {
     async execute(sql: string) {
@@ -97,6 +115,11 @@ const mockOpenMemoryCore = jest.fn(async (): Promise<SqlDriver> => {
       // answer "present" so the embedder is kept.
       if (/sqlite_master/.test(sql)) return { rows: [{ name: 'episodic_vec' }], rowsAffected: 0 };
       if (/FROM embedding_meta/.test(sql)) return { rows: [], rowsAffected: 0 };
+      // The init path resolves the active persona through app_settings +
+      // PersonaStore; answer with one default persona row so resolution
+      // succeeds without a real DB.
+      if (/FROM app_settings/.test(sql)) return { rows: [], rowsAffected: 0 };
+      if (/FROM personas/.test(sql)) return { rows: [defaultPersonaRow()], rowsAffected: 0 };
       return { rows: [], rowsAffected: 0 };
     },
     async transaction<T>(fn: (tx: SqlDriver) => Promise<T>): Promise<T> {

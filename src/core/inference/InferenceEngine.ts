@@ -38,6 +38,13 @@ export interface InferenceEngine {
   /** Persist current KV state (first `tokenCount` tokens) — spec §6 KV snapshot. */
   saveSession(path: string, tokenCount?: number): Promise<number>;
   loadSession(path: string): Promise<{ tokensLoaded: number }>;
+  /**
+   * Drops the cached KV state without touching the loaded model. Called when
+   * the active persona changes: the next persona may have no snapshot, and the
+   * previous persona's KV must not leak into its replies. Optional so existing
+   * test doubles do not all need to grow a method.
+   */
+  clearCache?(): Promise<void>;
   embed?(text: string): Promise<Float32Array>;
 }
 

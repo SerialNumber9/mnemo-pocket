@@ -178,4 +178,15 @@ export class ForegroundDrain {
   dispose(): void {
     this.disposed = true;
   }
+
+  /**
+   * Forget the rate gates. Called when the active persona changes: a backlog
+   * belongs to a persona, so the new persona's first return to the foreground
+   * must not inherit the old persona's 5-minute interval. Does not cancel the
+   * current run or touch `disposed`/`phase`.
+   */
+  reset(): void {
+    this.lastDrainAt = null;
+    this.lastDeniedAt = null;
+  }
 }

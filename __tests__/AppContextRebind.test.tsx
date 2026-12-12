@@ -18,7 +18,7 @@ import { AppProvider, useApp, type AppRuntime } from '../src/ui/context/AppConte
 import { MODELS, modelsForTier } from '../src/core/device/tiers';
 import * as engineBinding from '../src/platform/engineBinding';
 import type { InstalledModel } from '../src/platform/modelDownload';
-import type { SqlDriver } from '../src/core/db/SqlDriver';
+import type { Row, SqlDriver } from '../src/core/db/SqlDriver';
 
 jest.setTimeout(15000);
 
@@ -91,9 +91,32 @@ jest.mock('../src/platform/llamaEngine', () => ({
   })),
 }));
 
+
+/** Minimal persona row so resolveActivePersona sees a valid active persona. */
+function defaultPersonaRow(): Row {
+  return {
+    id: 'default_aki',
+    name: 'Aki',
+    base_system_prompt: 'prompt',
+    lora_path: null,
+    kv_snapshot_path: null,
+    intimacy: 0,
+    trust: 0,
+    mood_valence: 0,
+    energy_level: 1,
+    unresolved_thought: null,
+    updated_at: 1,
+  };
+}
+
 const mockOpenMemoryCore = jest.fn(async (): Promise<SqlDriver> => {
   const driver: SqlDriver = {
-    async execute() {
+    async execute(sql: string) {
+      // The init path resolves the active persona through app_settings +
+      // PersonaStore; answer with one default persona row so resolution
+      // succeeds without a real DB.
+      if (/FROM app_settings/.test(sql)) return { rows: [], rowsAffected: 0 };
+      if (/FROM personas/.test(sql)) return { rows: [defaultPersonaRow()], rowsAffected: 0 };
       return { rows: [], rowsAffected: 0 };
     },
     async transaction<T>(fn: (tx: SqlDriver) => Promise<T>): Promise<T> {

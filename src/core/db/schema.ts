@@ -113,6 +113,31 @@ export const MIGRATIONS: Migration[] = [
       )`,
     ],
   },
+  {
+    // Key/value app settings. The first key is the active persona id, so the
+    // "current persona" becomes a persisted fact instead of a constant.
+    //
+    // Upgrade path: a database with exactly one persona points at it. Picking
+    // "the most recently updated" would be wrong — extraction refreshes
+    // personas.updated_at on every cycle, so that column says nothing about
+    // which persona the user was chatting with. A fresh database has no
+    // personas yet (0 rows), so nothing is written here; the resolver writes
+    // the row after it ensures the default persona exists. A legacy database
+    // with several personas also gets no row and falls back the same way,
+    // which matches the old behavior of always using the default persona.
+    version: 3,
+    statements: [
+      `CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      )`,
+      `INSERT OR IGNORE INTO app_settings (key, value, updated_at)
+       SELECT 'active_persona_id', id, CAST(strftime('%s','now') AS INTEGER) * 1000
+       FROM personas
+       WHERE (SELECT COUNT(*) FROM personas) = 1`,
+    ],
+  },
 ];
 
 export async function migrate(db: SqlDriver, opts: { vec: boolean }): Promise<number> {
