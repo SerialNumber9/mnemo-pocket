@@ -201,14 +201,23 @@ export function ChatScreen() {
   const triggerDream = async () => {
     const r = await runDreamNow();
     if (!r) return;
-    if (r.skippedReason === 'no_messages') {
-      Alert.alert('记忆整理', '暂无未处理的新对话。');
-    } else if (r.skippedReason === 'preempted') {
-      Alert.alert('记忆整理', '对话优先，本次整理已让出模型，稍后会自动重试。');
-    } else if (r.skippedReason === 'mutex_denied') {
-      Alert.alert('记忆整理', '当前有其他任务占用模型，请稍后再试。');
-    } else {
-      Alert.alert('记忆整理完成', `处理 ${r.processedMessages} 条消息，提取 ${r.facts.length} 条事实。`);
+    // Only an undefined reason means the cycle actually ran. Every skip gets
+    // honest copy: none of them may claim "完成" or report extracted counts.
+    switch (r.skippedReason) {
+      case 'mock_engine':
+        Alert.alert('记忆整理', '演示模式下不进行记忆提炼，下载本地模型后自动开始。');
+        return;
+      case 'no_messages':
+        Alert.alert('记忆整理', '当前没有需要整理的对话。');
+        return;
+      case 'preempted':
+        Alert.alert('记忆整理', '对话优先，本次整理已让出模型，稍后会自动重试。');
+        return;
+      case 'mutex_denied':
+        Alert.alert('记忆整理', '引擎正忙，稍后再试。');
+        return;
+      default:
+        Alert.alert('记忆整理完成', `处理 ${r.processedMessages} 条消息，提取 ${r.facts.length} 条事实。`);
     }
   };
 
