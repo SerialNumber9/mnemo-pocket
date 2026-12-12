@@ -39,6 +39,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Self-test documentation reference checker
+        run: node scripts/check-doc-refs.mjs --self-test
+
       # 文档里的反引号路径/行号会随代码漂移；这一步让漂移在 CI 里就失败。
       - name: Check documentation references
         run: npm run docs:refs
