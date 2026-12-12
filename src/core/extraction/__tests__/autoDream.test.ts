@@ -31,6 +31,7 @@ function setup(
   opts: {
     power?: PowerState;
     personaId?: string | null;
+    mockEngine?: boolean;
     scheduler?: Partial<Pick<AutoDreamDeps, 'graceMs' | 'minRetryMs' | 'maxRetryMs' | 'minIntervalMs' | 'maxCycles'>>;
   } = {},
 ) {
@@ -42,11 +43,13 @@ function setup(
   const stopInFlight = jest.fn();
   const logError = jest.fn();
   const getPowerState = jest.fn(async () => power);
+  let mockEngine = opts.mockEngine ?? false;
   const scheduler = new AutoDreamScheduler({
     mutex,
     dreamer: { run },
     getPowerState,
     getPersonaId: () => (opts.personaId === undefined ? PERSONA : opts.personaId),
+    isMockEngine: () => mockEngine,
     stopInFlight,
     logError,
     ...opts.scheduler,
@@ -82,6 +85,9 @@ function setup(
     },
     setPower: (next: PowerState) => {
       power = next;
+    },
+    setMockEngine: (v: boolean) => {
+      mockEngine = v;
     },
     background,
     active,
@@ -415,5 +421,57 @@ describe('AutoDreamScheduler', () => {
     ctx.scheduler.onTrimMemory();
     await ctx.advance(60_000 * 5);
     expect(ctx.run).toHaveBeenCalledTimes(1);
+  });
+
+  describe('demo/mock engine', () => {
+    it('skips before reading power or touching the mutex, without running the dreamer', async () => {
+      const ctx = setup({ mockEngine: true });
+
+      ctx.background();
+      await ctx.advance(60_000);
+
+      expect(ctx.run).not.toHaveBeenCalled();
+      // The check sits ahead of getPowerState, so even the (cheap) battery read
+      // is skipped: under the mock there is nothing the battery could unlock.
+      expect(ctx.getPowerState).not.toHaveBeenCalled();
+      expect(ctx.mutex.foregroundPending).toBe(false);
+      expect(ctx.scheduler.lastSkipReason).toBe('mock_engine');
+    });
+
+    it('keeps the skipped-tick backoff, so a real model later still gets its cycle', async () => {
+      const ctx = setup({ mockEngine: true });
+      ctx.background();
+
+      // Each skip re-arms with the same 60 -> 120 -> ... backoff; nothing runs
+      // and the battery is never even read.
+      await ctx.advance(60_000);
+      await ctx.advance(60_000);
+      await ctx.advance(120_000);
+      expect(ctx.run).not.toHaveBeenCalled();
+      expect(ctx.getPowerState).not.toHaveBeenCalled();
+      expect(ctx.scheduler.lastSkipReason).toBe('mock_engine');
+    });
+
+    it('runs normally once the engine is no longer the mock', async () => {
+      const ctx = setup({ mockEngine: true });
+      ctx.background();
+
+      // First grace tick skips under the mock and re-arms the standard 60s
+      // retry, proving the skipped-tick backoff is unchanged.
+      await ctx.advance(60_000);
+      expect(ctx.run).not.toHaveBeenCalled();
+
+      // A real model binds before the retry fires; the pending timer is kept
+      // and fires at its original delay, then takes the normal power + mutex
+      // path.
+      ctx.setMockEngine(false);
+      await ctx.advance(59_999);
+      expect(ctx.run).not.toHaveBeenCalled();
+      await ctx.advance(1);
+      expect(ctx.run).toHaveBeenCalledTimes(1);
+      expect(ctx.run.mock.calls[0]).toEqual([PERSONA, ACCEPTABLE]);
+      expect(ctx.getPowerState).toHaveBeenCalledTimes(1);
+      expect(ctx.scheduler.lastSkipReason).toBeNull();
+    });
   });
 });

@@ -44,6 +44,7 @@ function setup(
     personaId?: string | null;
     hasBacklog?: boolean;
     busy?: boolean;
+    mockEngine?: boolean;
     report?: DreamReport;
     run?: jest.Mock<Promise<DreamReport>, RunArgs>;
     minIntervalMs?: number;
@@ -53,6 +54,7 @@ function setup(
   let now = 1_000_000;
   let hasBacklog = opts.hasBacklog ?? true;
   let busy = opts.busy ?? false;
+  let mockEngine = opts.mockEngine ?? false;
   const run =
     opts.run ??
     jest.fn<Promise<DreamReport>, RunArgs>(async () => opts.report ?? REPORT);
@@ -62,6 +64,7 @@ function setup(
   const drain = new ForegroundDrain({
     dreamer: { run },
     getPersonaId: () => (opts.personaId === undefined ? PERSONA : opts.personaId),
+    isMockEngine: () => mockEngine,
     hasBacklog: async () => hasBacklog,
     isForegroundBusy: () => busy,
     getPowerState,
@@ -86,6 +89,9 @@ function setup(
     },
     setBusy: (v: boolean) => {
       busy = v;
+    },
+    setMockEngine: (v: boolean) => {
+      mockEngine = v;
     },
     /** background → active */
     returnToForeground: async () => {
@@ -341,6 +347,7 @@ describe('ForegroundDrain', () => {
     const drain = new ForegroundDrain({
       dreamer: { run },
       getPersonaId: () => PERSONA,
+      isMockEngine: () => false,
       hasBacklog: () => backlogGate.promise,
       isForegroundBusy: () => false,
       getPowerState: async () => POWER,
@@ -390,5 +397,38 @@ describe('ForegroundDrain', () => {
     // must never re-enter.
     await ctx.returnToForeground();
     expect(ctx.run).toHaveBeenCalledTimes(1);
+  });
+
+  describe('demo/mock engine', () => {
+    it('does not run the dreamer and consumes no gate while the mock is bound', async () => {
+      const ctx = setup({ mockEngine: true });
+
+      await ctx.returnToForeground();
+      expect(ctx.run).not.toHaveBeenCalled();
+      // Cheap checks before the run are skipped too: the drain bails before
+      // touching the battery or the backlog query.
+      expect(ctx.getPowerState).not.toHaveBeenCalled();
+
+      // Backlog still accumulates under the mock; it is simply left untouched.
+      ctx.setBacklog(true);
+      await ctx.returnToForeground();
+      expect(ctx.run).not.toHaveBeenCalled();
+    });
+
+    it('drains the backlog on the next foreground return once a real model is bound', async () => {
+      const ctx = setup({ mockEngine: true });
+
+      // Two foreground returns under the mock leave every gate untouched.
+      await ctx.returnToForeground();
+      await ctx.returnToForeground();
+      expect(ctx.run).not.toHaveBeenCalled();
+
+      // Bind a real model: the very next return drains immediately, proving the
+      // mock skips did not arm lastDrainAt or lastDeniedAt.
+      ctx.setMockEngine(false);
+      await ctx.returnToForeground();
+      expect(ctx.run).toHaveBeenCalledTimes(1);
+      expect(ctx.run.mock.calls[0]).toEqual([PERSONA, POWER, { force: true }]);
+    });
   });
 });

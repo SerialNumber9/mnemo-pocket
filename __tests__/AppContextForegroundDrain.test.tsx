@@ -36,7 +36,17 @@ jest.mock('../src/platform/androidDevice', () => ({
 jest.mock('../src/platform/modelDownloadBridge', () => ({
   nativeDownloadBridge: {
     prepareModelsDir: jest.fn(async () => MODELS_DIR),
-    listModels: jest.fn(async () => []),
+    // A downloaded foreground model keeps startup on the real (mocked) engine:
+    // the drain deliberately runs nothing under the demo/mock engine, so these
+    // wiring tests must bind a real one.
+    listModels: jest.fn(async () => [
+      {
+        fileName: 'Qwen3.5-0.8B-Unredacted-MAX.Q8_0.gguf',
+        modelId: 'qwen3.5-0.8b-q8_0',
+        size: 811843584,
+        modifiedAt: 0,
+      },
+    ]),
     download: jest.fn(async () => {
       throw new Error('download must not start during startup');
     }),

@@ -47,6 +47,14 @@ export interface ForegroundDrainDeps {
   dreamer: AutoDreamDreamer;
   /** Persona to extract for; null when the app has not loaded one yet. */
   getPersonaId: () => string | null;
+  /**
+   * True while the demo/mock engine is the active inference target. Under it a
+   * drain would persist heuristic keyword guesses as real memories, so it is
+   * skipped entirely. Mock-mode conversations still accumulate as unextracted
+   * rows; that is intended — a later real model consumes them, and nothing is
+   * ever lost. Deciding this here keeps `BackgroundDreamer` engine-agnostic.
+   */
+  isMockEngine: () => boolean;
   /** True when at least one unextracted message exists for the persona. */
   hasBacklog: () => Promise<boolean>;
   /** True while a foreground reply is generating; a drain must not start then. */
@@ -119,6 +127,10 @@ export class ForegroundDrain {
 
     const personaId = this.deps.getPersonaId();
     if (!personaId) return;
+    // Demo/mock engine: extract nothing. No gate is touched, so the moment a
+    // real model is bound the next foreground return drains the backlog that
+    // piled up (still unextracted) during the mock session.
+    if (this.deps.isMockEngine()) return;
     if (this.deps.isForegroundBusy()) return;
 
     // Set before the first await: another AppState event can arrive while

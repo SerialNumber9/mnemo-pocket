@@ -9,7 +9,13 @@ import { applyExtraction } from './apply';
 import { EXTRACTION_JSON_SCHEMA, parseExtraction } from './schema';
 
 export interface DreamReport {
-  skippedReason?: 'mutex_denied' | 'no_messages' | 'preempted';
+  /**
+   * Why a cycle produced no work. `mock_engine` is never returned by
+   * `BackgroundDreamer` itself — the automatic schedulers skip before calling
+   * it, and AppContext's manual `runDreamNow` synthesises it so the UI can tell
+   * "demo mode" apart from "nothing to do".
+   */
+  skippedReason?: 'mutex_denied' | 'no_messages' | 'preempted' | 'mock_engine';
   processedMessages: number;
   facts: UpsertOutcome[];
   episodicId: string | null;
@@ -19,7 +25,12 @@ export interface DreamReport {
 
 const EXTRACTION_SYSTEM = `你是端侧记忆提炼器。阅读用户与角色的对话，仅输出符合 JSON Schema 的严格 JSON，提取情绪变化、客观事实与偏好、情景胶囊和未来事件线索。`;
 
-const EMPTY_REPORT: DreamReport = {
+/**
+ * The shape of a report from a cycle that did no work. Exported so a caller
+ * that needs to synthesise a skip without running the dreamer (the manual
+ * demo-mode path in AppContext) reuses the one canonical shape.
+ */
+export const EMPTY_REPORT: DreamReport = {
   processedMessages: 0,
   facts: [],
   episodicId: null,
