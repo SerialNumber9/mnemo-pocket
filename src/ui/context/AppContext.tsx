@@ -198,9 +198,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   // returns immediately) and never actually refresh. The init effect's
   // dependency list must not gain `refreshState` either — that would re-run
   // init and reopen the DB. Forward through a ref, same pattern as
-  // `personaIdRef`: every render writes the latest callback here.
+  // `personaIdRef`, so the listener gets the latest committed callback.
+  // Write in an effect so a discarded concurrent render cannot overwrite the ref.
   const refreshStateRef = useRef<() => Promise<void>>(async () => undefined);
-  refreshStateRef.current = refreshState;
+  useEffect(() => {
+    refreshStateRef.current = refreshState;
+  }, [refreshState]);
 
   /**
    * Builds the foreground orchestrator for a persona. Kept as a callback so a
