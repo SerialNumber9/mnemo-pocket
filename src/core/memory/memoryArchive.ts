@@ -5,9 +5,9 @@ import { newId } from '../util/id';
  * Versioned, portable snapshot of a persona's memory (backup / device transfer).
  *
  * Design notes:
- *  - Ids in the archive are display-only. Import always assigns fresh local ids
- *    and de-duplicates on a *deterministic key*, so importing the same file
- *    twice never doubles the rows.
+ *  - Import keeps persona ids and assigns fresh local ids to new child rows.
+ *    Archived fact ids let us restore references to new or existing facts.
+ *    Deterministic keys still decide which rows to skip.
  *  - Conflict policy: "later import never overwrites local edits" — when a row
  *    with the same deterministic key already exists locally it is skipped. A
  *    backup restored after the user edited a fact must not clobber that edit.
@@ -35,6 +35,8 @@ export interface ArchivedPersona {
 }
 
 export interface ArchivedFact {
+  /** Always exported. Earlier version 1 archives omitted fact ids. */
+  id?: string;
   personaId: string;
   entity: string;
   attribute: string;
@@ -90,10 +92,14 @@ export interface ImportSummary {
   personasSkipped: number;
   factsAdded: number;
   factsSkipped: number;
+  /** New facts whose non-null supersededBy could not be resolved and was left NULL. */
+  supersededLinksDropped: number;
   episodicAdded: number;
   episodicSkipped: number;
   triggersAdded: number;
   triggersSkipped: number;
+  /** New triggers whose non-null sourceFactId could not be resolved and was left NULL. */
+  triggerSourceLinksDropped: number;
 }
 
 /** Raised for any invalid archive; carries a user-readable Chinese message. */
@@ -144,7 +150,7 @@ export async function exportMemory(db: SqlDriver, personaId: string, now: number
     [personaId],
   );
   const factsRes = await db.execute(
-    `SELECT persona_id, entity, attribute, value, causal_context, confidence, status,
+    `SELECT id, persona_id, entity, attribute, value, causal_context, confidence, status,
             superseded_by, locked, access_count, created_at, last_accessed_at
      FROM fact_nodes WHERE persona_id = ? ORDER BY created_at ASC`,
     [personaId],
@@ -175,6 +181,7 @@ export async function exportMemory(db: SqlDriver, personaId: string, now: number
   }));
 
   const facts: ArchivedFact[] = factsRes.rows.map(r => ({
+    id: r.id as string,
     personaId: r.persona_id as string,
     entity: r.entity as string,
     attribute: r.attribute as string,
@@ -301,6 +308,7 @@ export function validateArchive(input: unknown): MemoryArchive {
       throw new MemoryArchiveError(`${at}.status 非法：${String(status)}`);
     }
     return {
+      id: f.id === undefined ? undefined : requireString(f.id, `${at}.id`),
       personaId: pid,
       entity: requireString(f.entity, `${at}.entity`),
       attribute: requireString(f.attribute, `${at}.attribute`),
@@ -381,10 +389,12 @@ export function parseArchive(text: string): MemoryArchive {
 
 /**
  * Writes a validated archive into `db`. All-or-nothing: validation happens up
- * front, then every insert runs inside one `SqlDriver.transaction`.
+ * front, then all inserts and link updates run inside one `SqlDriver.transaction`.
  *
  * Existing rows are matched by deterministic key and left untouched, so a
  * re-import is a no-op and a restored backup never overwrites later local edits.
+ * Only fact ids present in the archive can resolve references. Missing targets
+ * (including those in older v1 backups without ids) leave a counted NULL link.
  */
 export async function importMemory(db: SqlDriver, archive: MemoryArchive): Promise<ImportSummary> {
   // Re-validate in case a caller hand-built the object instead of parsing text.
@@ -396,10 +406,12 @@ export async function importMemory(db: SqlDriver, archive: MemoryArchive): Promi
       personasSkipped: 0,
       factsAdded: 0,
       factsSkipped: 0,
+      supersededLinksDropped: 0,
       episodicAdded: 0,
       episodicSkipped: 0,
       triggersAdded: 0,
       triggersSkipped: 0,
+      triggerSourceLinksDropped: 0,
     };
 
     for (const p of a.data.personas) {
@@ -422,21 +434,27 @@ export async function importMemory(db: SqlDriver, archive: MemoryArchive): Promi
 
     // --- facts ---
     const existingFacts = await tx.execute(
-      'SELECT persona_id, entity, attribute, created_at FROM fact_nodes',
+      'SELECT id, persona_id, entity, attribute, created_at FROM fact_nodes',
     );
-    const factKeys = new Set(
-      existingFacts.rows.map(r =>
+    const factIdsByKey = new Map(
+      existingFacts.rows.map(r => [
         factKey({
           personaId: r.persona_id as string,
           entity: r.entity as string,
           attribute: r.attribute as string,
           createdAt: r.created_at as number,
         }),
-      ),
+        r.id as string,
+      ]),
     );
+    const localFactIds = new Map<string, string>();
+    const pendingLinks: { localId: string; supersededBy: string }[] = [];
     for (const f of a.data.facts) {
       const key = factKey(f);
-      if (factKeys.has(key)) {
+      const existingId = factIdsByKey.get(key);
+      const localId = existingId ?? newId();
+      if (f.id !== undefined) localFactIds.set(f.id, localId);
+      if (existingId !== undefined) {
         summary.factsSkipped++;
         continue;
       }
@@ -444,11 +462,22 @@ export async function importMemory(db: SqlDriver, archive: MemoryArchive): Promi
         `INSERT INTO fact_nodes (id, persona_id, entity, attribute, value, causal_context, confidence,
            status, superseded_by, locked, access_count, created_at, last_accessed_at)
          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        [newId(), f.personaId, f.entity, f.attribute, f.value, f.causalContext, f.confidence,
-          f.status, f.supersededBy, f.locked ? 1 : 0, f.accessCount, f.createdAt, f.lastAccessedAt],
+        [localId, f.personaId, f.entity, f.attribute, f.value, f.causalContext, f.confidence,
+          f.status, null, f.locked ? 1 : 0, f.accessCount, f.createdAt, f.lastAccessedAt],
       );
-      factKeys.add(key);
+      factIdsByKey.set(key, localId);
+      if (f.supersededBy !== null) pendingLinks.push({ localId, supersededBy: f.supersededBy });
       summary.factsAdded++;
+    }
+
+    // A superseder can appear later in the archive. Only update newly inserted rows.
+    for (const { localId, supersededBy } of pendingLinks) {
+      const targetId = localFactIds.get(supersededBy);
+      if (targetId === undefined) {
+        summary.supersededLinksDropped++;
+        continue;
+      }
+      await tx.execute('UPDATE fact_nodes SET superseded_by = ? WHERE id = ?', [targetId, localId]);
     }
 
     // --- episodic (+ FTS mirror) ---
@@ -504,10 +533,12 @@ export async function importMemory(db: SqlDriver, archive: MemoryArchive): Promi
         summary.triggersSkipped++;
         continue;
       }
+      const sourceFactId = t.sourceFactId === null ? null : localFactIds.get(t.sourceFactId) ?? null;
+      if (t.sourceFactId !== null && sourceFactId === null) summary.triggerSourceLinksDropped++;
       await tx.execute(
         `INSERT INTO proactive_triggers (id, persona_id, source_fact_id, event_summary, trigger_at,
            precomputed_message, precomputed_kv_path, status) VALUES (?,?,?,?,?,?,?,?)`,
-        [newId(), t.personaId, t.sourceFactId, t.eventSummary, t.triggerAt,
+        [newId(), t.personaId, sourceFactId, t.eventSummary, t.triggerAt,
           t.precomputedMessage, t.precomputedKvPath, t.status],
       );
       triggerKeys.add(key);

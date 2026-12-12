@@ -182,10 +182,12 @@ describe('MemoryInspectorScreen backup actions', () => {
       personasSkipped: 1,
       factsAdded: 2,
       factsSkipped: 1,
+      supersededLinksDropped: 0,
       episodicAdded: 3,
       episodicSkipped: 0,
       triggersAdded: 0,
       triggersSkipped: 0,
+      triggerSourceLinksDropped: 0,
     }));
     const tree = await render(
       { getDb: () => fakeDb, readArchive, importMemory },
@@ -282,10 +284,12 @@ describe('MemoryInspectorScreen export listing', () => {
       personasSkipped: 0,
       factsAdded: 0,
       factsSkipped: 0,
+      supersededLinksDropped: 0,
       episodicAdded: 0,
       episodicSkipped: 0,
       triggersAdded: 0,
       triggersSkipped: 0,
+      triggerSourceLinksDropped: 0,
     }));
     const tree = await render(
       {
@@ -340,10 +344,12 @@ describe('MemoryInspectorScreen export listing', () => {
           personasSkipped: 0,
           factsAdded: 0,
           factsSkipped: 0,
+          supersededLinksDropped: 0,
           episodicAdded: 0,
           episodicSkipped: 0,
           triggersAdded: 0,
           triggersSkipped: 0,
+          triggerSourceLinksDropped: 0,
         }),
         listExports: async () => {
           throw new Error('路径必须位于应用私有目录内');
