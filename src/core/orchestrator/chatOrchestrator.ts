@@ -274,7 +274,10 @@ export class ChatOrchestrator {
   }
 
   async editReply(assistantMsgId: string, newContent: string): Promise<void> {
-    await this.deps.messages.updateContent(assistantMsgId, newContent.trim());
+    const clean = newContent.trim();
+    if (!clean) throw new Error('回复内容不能为空');
+    const updated = await this.deps.messages.replaceContent(assistantMsgId, clean);
+    if (!updated) throw new Error('这条消息已经不在了，修改未保存');
   }
 
   /** Spec §7: long-press bubble → pin as important memory (365-day half-life). */
