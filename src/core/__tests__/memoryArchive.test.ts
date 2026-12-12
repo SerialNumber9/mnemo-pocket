@@ -50,6 +50,23 @@ async function seed(db: SqlDriver) {
   );
 }
 
+async function linkedArchive(): Promise<MemoryArchive> {
+  const src = await setup();
+  await src.execute(
+    `INSERT INTO fact_nodes (id, persona_id, entity, attribute, value, status,
+       superseded_by, created_at, last_accessed_at) VALUES
+       ('a', ?, 'user', 'city', '上海', 'deprecated', 'b', 100, 100),
+       ('b', ?, 'user', 'city', '杭州', 'valid', NULL, 200, 200)`,
+    [P, P],
+  );
+  await src.execute(
+    `INSERT INTO proactive_triggers (id, persona_id, source_fact_id, event_summary, trigger_at)
+     VALUES ('t', ?, 'a', '上海天气提醒', 300)`,
+    [P],
+  );
+  return exportMemory(src, P);
+}
+
 async function counts(db: SqlDriver) {
   const one = async (table: string) =>
     ((await db.execute(`SELECT COUNT(*) AS n FROM ${table}`)).rows[0].n as number);
@@ -113,6 +130,113 @@ describe('memoryArchive export/import round trip', () => {
       `SELECT id FROM episodic_fts WHERE episodic_fts MATCH '"去爬山"'`,
     );
     expect(fts.rows).toHaveLength(1);
+  });
+
+  it('restores supersession and trigger links using fresh local fact ids', async () => {
+    const archive = parseArchive(serializeArchive(await linkedArchive()));
+    expect(archive.version).toBe(1);
+    expect(archive.data.facts.map(f => f.id)).toEqual(['a', 'b']);
+
+    const dst = createNodeDriver();
+    await migrate(dst, { vec: false });
+    const summary = await importMemory(dst, archive);
+    expect(summary).toMatchObject({ supersededLinksDropped: 0, triggerSourceLinksDropped: 0 });
+
+    const { rows: [a, b] } = await dst.execute(
+      'SELECT id, status, superseded_by FROM fact_nodes ORDER BY created_at',
+    );
+    expect(a.id).toEqual(expect.any(String));
+    expect(b.id).toEqual(expect.any(String));
+    expect(a.id).not.toBe(archive.data.facts[0].id);
+    expect(b.id).not.toBe(archive.data.facts[1].id);
+    expect(a.status).toBe('deprecated');
+    expect(a.superseded_by).toBe(b.id);
+    const triggers = await dst.execute('SELECT source_fact_id FROM proactive_triggers');
+    expect(triggers.rows).toEqual([{ source_fact_id: a.id }]);
+  });
+
+  it('imports legacy v1 facts without ids and counts both kinds of unresolved links', async () => {
+    const archive = await linkedArchive();
+    for (const fact of archive.data.facts) delete fact.id;
+
+    const dst = await setup();
+    const summary = await importMemory(dst, parseArchive(serializeArchive(archive)));
+    expect(summary).toMatchObject({
+      factsAdded: 2,
+      triggersAdded: 1,
+      supersededLinksDropped: 1,
+      triggerSourceLinksDropped: 1,
+    });
+    const facts = await dst.execute(`SELECT superseded_by FROM fact_nodes WHERE status = 'deprecated'`);
+    expect(facts.rows).toEqual([{ superseded_by: null }]);
+    const triggers = await dst.execute('SELECT source_fact_id FROM proactive_triggers');
+    expect(triggers.rows).toEqual([{ source_fact_id: null }]);
+  });
+
+  it('drops references outside the archive even if the same id exists locally', async () => {
+    const archive = await linkedArchive();
+    const dst = await setup();
+    await seed(dst);
+    archive.data.facts[0].supersededBy = 'f1';
+    archive.data.triggers[0].sourceFactId = null;
+
+    const summary = await importMemory(dst, archive);
+    expect(summary).toMatchObject({ supersededLinksDropped: 1, triggerSourceLinksDropped: 0 });
+    const facts = await dst.execute(
+      `SELECT superseded_by FROM fact_nodes WHERE created_at = 100 AND attribute = 'city'`,
+    );
+    expect(facts.rows).toEqual([{ superseded_by: null }]);
+  });
+
+  it('maps new links to skipped facts on re-import without overwriting local edits', async () => {
+    const archive = await linkedArchive();
+    const dst = await setup();
+    await importMemory(dst, archive);
+    const { rows: [a, b] } = await dst.execute('SELECT id FROM fact_nodes ORDER BY created_at');
+    await dst.execute('UPDATE fact_nodes SET superseded_by = NULL WHERE id = ?', [a.id]);
+    const before = await counts(dst);
+
+    const repeat = await importMemory(dst, archive);
+    expect(repeat).toMatchObject({
+      personasSkipped: 1,
+      factsSkipped: 2,
+      triggersSkipped: 1,
+      factsAdded: 0,
+      triggersAdded: 0,
+      supersededLinksDropped: 0,
+      triggerSourceLinksDropped: 0,
+    });
+    expect(await counts(dst)).toEqual(before);
+
+    archive.data.facts.unshift({
+      ...archive.data.facts[0], id: 'older', value: '苏州', createdAt: 50, supersededBy: 'a',
+    });
+    archive.data.triggers.push({ ...archive.data.triggers[0], triggerAt: 400, sourceFactId: 'b' });
+    const partial = await importMemory(dst, archive);
+    expect(partial).toMatchObject({
+      factsAdded: 1,
+      factsSkipped: 2,
+      triggersAdded: 1,
+      triggersSkipped: 1,
+      supersededLinksDropped: 0,
+      triggerSourceLinksDropped: 0,
+    });
+    const facts = await dst.execute('SELECT superseded_by FROM fact_nodes ORDER BY created_at');
+    expect(facts.rows).toEqual([{ superseded_by: a.id }, { superseded_by: null }, { superseded_by: null }]);
+    const triggers = await dst.execute('SELECT source_fact_id FROM proactive_triggers ORDER BY trigger_at');
+    expect(triggers.rows).toEqual([{ source_fact_id: a.id }, { source_fact_id: b.id }]);
+  });
+
+  it('rolls back inserts if updating a supersession link fails', async () => {
+    const archive = await linkedArchive();
+    const dst = createNodeDriver();
+    await migrate(dst, { vec: false });
+    await dst.execute(
+      `CREATE TRIGGER fail_link BEFORE UPDATE OF superseded_by ON fact_nodes
+       BEGIN SELECT RAISE(ABORT, '回填失败'); END`,
+    );
+    await expect(importMemory(dst, archive)).rejects.toThrow(/回填失败/);
+    expect(await counts(dst)).toEqual({ personas: 0, facts: 0, episodic: 0, fts: 0, triggers: 0 });
   });
 
   it('is idempotent: re-importing the same archive adds zero rows', async () => {
