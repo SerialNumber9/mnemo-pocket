@@ -1,5 +1,16 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { posix } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, posix } from 'node:path';
 
 // Match repository paths, not device paths, globs or rev:path citations.
 const projectDir = /^(?:src|__tests__|android|docs|scripts|\.github)\//;
@@ -54,15 +65,9 @@ function identifiers(sentence, source) {
   return candidates.filter(n => known.has(n));
 }
 
-const docs = ['.', 'docs'].flatMap(dir =>
-  readdirSync(dir, { withFileTypes: true })
-    .filter(entry => entry.isFile() && entry.name.endsWith('.md'))
-    .map(entry => posix.join(dir, entry.name)),
-);
-
 let paths = 0;
 let checked = 0;
-for (const doc of docs) {
+function checkDoc(doc) {
   const lines = readFileSync(doc, 'utf8').split(/\r?\n/);
   for (const [index, line] of lines.entries()) {
     const at = doc + ':' + (index + 1);
@@ -86,7 +91,8 @@ for (const doc of docs) {
         if (!file) throw new Error('missing or ambiguous path');
         source = readFileSync(file, 'utf8');
       } catch (error) {
-        console.warn('WARN', location, error.message);
+        console.error('FAIL', location, error.message);
+        process.exitCode = 1;
         continue;
       }
 
@@ -96,7 +102,8 @@ for (const doc of docs) {
       const after = line.slice(match.index).split(stop, 1)[0];
       const names = identifiers(before + after, source);
       if (!names.length) {
-        console.warn('WARN', location, 'no clear identifier');
+        console.error('FAIL', location, 'no clear identifier');
+        process.exitCode = 1;
         continue;
       }
 
@@ -116,8 +123,55 @@ for (const doc of docs) {
     }
   }
 }
-console.log('Checked', paths, 'paths and', checked, 'line references.');
-if (!paths) {
-  console.error('FAIL no repository paths found in *.md or docs/*.md');
-  process.exitCode = 1;
+
+function selfTest() {
+  const fixtures = join(import.meta.dirname, 'fixtures', 'docrefs');
+  const cases = JSON.parse(readFileSync(join(fixtures, 'cases.json'), 'utf8'));
+  if (!cases.length) throw new Error('No doc reference test cases found');
+
+  const cwd = mkdtempSync(join(tmpdir(), 'docrefs-'));
+  try {
+    mkdirSync(join(cwd, 'docs'));
+    cpSync(join(fixtures, 'src'), join(cwd, 'src'), { recursive: true });
+    for (const test of cases) {
+      writeFileSync(join(cwd, 'README.md'), test.markdown);
+      // Exercise the real CLI, including its exit status, in a fresh process.
+      const result = spawnSync(process.execPath, [import.meta.filename], {
+        cwd,
+        encoding: 'utf8',
+      });
+      const output = result.stdout + result.stderr;
+      const missing = test.includes.filter(s => !output.includes(s));
+      const unexpected = test.excludes.filter(s => output.includes(s));
+      if (result.status !== test.exit || missing.length || unexpected.length) {
+        console.error('FAIL', test.name, {
+          expectedExit: test.exit,
+          actualExit: result.status,
+          missing,
+          unexpected,
+        });
+        console.error(result.error ?? output.trim());
+        process.exitCode = 1;
+      }
+    }
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+  if (!process.exitCode) console.log('self-test:', cases.length, 'cases ok');
+}
+
+if (process.argv.includes('--self-test')) {
+  selfTest();
+} else {
+  const docs = ['.', 'docs'].flatMap(dir =>
+    readdirSync(dir, { withFileTypes: true })
+      .filter(entry => entry.isFile() && entry.name.endsWith('.md'))
+      .map(entry => posix.join(dir, entry.name)),
+  );
+  for (const doc of docs) checkDoc(doc);
+  console.log('Checked', paths, 'paths and', checked, 'line references.');
+  if (!paths) {
+    console.error('FAIL no repository paths found in *.md or docs/*.md');
+    process.exitCode = 1;
+  }
 }
