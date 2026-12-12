@@ -19,9 +19,20 @@ async function loadedEngine() {
 }
 
 describe('LlamaEngine KV snapshots', () => {
-  it('DOCUMENTS: 未加载时 saveSession 同步抛错，调用方的 .catch 无法捕获（当前行为，疑似 bug）', () => {
+  it('rejects saveSession when the model is not loaded', async () => {
     const engine = new LlamaEngine();
-    expect(() => engine.saveSession(snapshot, 12)).toThrow('LlamaEngine: model not loaded');
+    let p: Promise<number>;
+    expect(() => {
+      p = engine.saveSession('/x');
+    }).not.toThrow();
+    await expect(p!).rejects.toThrow('LlamaEngine: model not loaded');
+  });
+
+  it('routes the unloaded model error to .catch when saving a prefix', async () => {
+    const engine = new LlamaEngine();
+    const onError = jest.fn();
+    await engine.saveSession(snapshot, 12).catch(onError);
+    expect(onError).toHaveBeenCalledWith(new Error('LlamaEngine: model not loaded'));
   });
 
   it('rejects loadSession when the model is not loaded', async () => {
