@@ -301,6 +301,51 @@ describe('ChatOrchestrator regenerate safety', () => {
     expect((await messages.recent(DEFAULT_PERSONA_ID, 10)).filter(m => m.role === 'user')).toHaveLength(1);
   });
 
+  it('exposes isGenerating: true while a send is in flight, false once settled', async () => {
+    const engine = new ScriptEngine({ reply: '回复' });
+    const { orchestrator } = await setup(engine);
+    expect(orchestrator.isGenerating).toBe(false);
+
+    engine.park = true;
+    engine.tokensBeforeStop = 0;
+    const sendPromise = orchestrator.send('你好');
+    await engine.waitHeld();
+    // The foreground drain uses this to avoid interrupting an in-flight reply.
+    expect(orchestrator.isGenerating).toBe(true);
+
+    await orchestrator.stop();
+    await expect(sendPromise).rejects.toBeInstanceOf(SendStoppedError);
+    expect(orchestrator.isGenerating).toBe(false);
+
+    engine.park = false;
+    await orchestrator.send('再来');
+    expect(orchestrator.isGenerating).toBe(false);
+  });
+
+  it('reports isGenerating while send is only waiting for the background engine', async () => {
+    // The single-flight flag is set before acquireForeground, so a send parked
+    // in the wait loop must already read as generating. This is what keeps the
+    // foreground drain from starting a second engine user.
+    const engine = new ScriptEngine({ reply: '回复' });
+    const { orchestrator, mutex } = await setup(engine);
+
+    // Park the engine under the background holder, as an in-flight dream would.
+    mutex.setPhase('background');
+    expect(mutex.acquireBackgroundForced()).toBe(true);
+
+    const sendPromise = orchestrator.send('你好');
+    // Let the send reach and spin in acquireForeground's wait loop.
+    await new Promise(resolve => setTimeout(resolve, 40));
+    expect(mutex.current).toBe('background');
+    expect(orchestrator.isGenerating).toBe(true);
+
+    // Release the engine; the waiting send now acquires it and finishes.
+    mutex.releaseBackground();
+    const result = await sendPromise;
+    expect(result.assistantMessage.content).toBe('回复');
+    expect(orchestrator.isGenerating).toBe(false);
+  });
+
   it('rejects a second regenerate while one is in flight', async () => {
     const engine = new ScriptEngine({ reply: '旧回复' });
     const { orchestrator } = await setup(engine);

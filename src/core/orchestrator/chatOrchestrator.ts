@@ -95,6 +95,11 @@ export class ChatOrchestrator {
    */
   private generating = false;
 
+  /** True while a send or regenerate holds the single-flight gate (read-only). */
+  get isGenerating(): boolean {
+    return this.generating;
+  }
+
   constructor(
     private deps: {
       personaId: string;
