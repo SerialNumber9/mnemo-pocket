@@ -857,7 +857,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [stores, mutex, buildOrchestrator, refreshState],
   );
 
-  const memoryHealthy = !memoryWarning && (!device || isMemoryHealthy(device, device.rssBytes, embedderRssBytes));
+  // 未知不等于健康。没有有效 RSS 时，单看预算上限会误亮绿点。
+  const memoryHealthy =
+    !memoryWarning &&
+    device !== null &&
+    device.rssBytes > 0 &&
+    isMemoryHealthy(device, device.rssBytes, embedderRssBytes);
 
   const value: AppRuntime = {
     ready,

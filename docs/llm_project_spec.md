@@ -22,6 +22,8 @@
 | **内存安全水位 (OOM 防护)** | 峰值 RSS `< 设备物理内存 × 55%` | 触发系统低内存警告（`onTrimMemory`）时立即释放后台模型与缓存 |
 | **隐私安全红线** | **零网络遥测与对话上传** | 除用户主动触发从 Hugging Face 下载 GGUF 模型权重外，所有推理、向量化与存储均在本地沙盒完成 |
 
+由于 `Debug.getPss()` 在不可调试的进程中可能返回 0，Android release 构建在启动和前台采样时通过 `ActivityManager.getProcessMemoryInfo` 读取本进程的 `totalPss`（KB × 1024 转为字节）来估算 RSS，采样失败时保留上次有效值。
+
 ---
 
 ## 2. 系统架构与核心模块划分 (System Architecture)

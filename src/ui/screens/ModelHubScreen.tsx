@@ -12,6 +12,10 @@ import { useApp } from '../context/AppContext';
 const GB = 1024 ** 3;
 const MB = 1024 ** 2;
 
+function formatRss(bytes: number): string {
+  return Number.isFinite(bytes) && bytes > 0 ? `${(bytes / MB).toFixed(0)} MB` : '未知';
+}
+
 function statusLabel(model: DownloadableModel, state: DownloadState | undefined, installed: boolean) {
   if (state?.status === 'downloading') {
     const pct = (progressRatio(state.receivedBytes, state.totalBytes) * 100).toFixed(0);
@@ -73,7 +77,7 @@ export function ModelHubScreen() {
         <Text style={styles.title}>本机硬件画像 (Android)</Text>
         <Text style={styles.meta}>
           物理内存：{device ? `${(device.totalRamBytes / GB).toFixed(1)} GB` : '检测中…'} · 当前 RSS：
-          {device ? `${(device.rssBytes / MB).toFixed(0)} MB` : '—'}
+          {device ? formatRss(device.rssBytes) : '—'}
         </Text>
         <Text style={styles.meta}>
           GPU 加速 (Vulkan)：{device?.gpuAccel ? '支持' : '未启用'} · 推荐档位：Tier-{recommendedTier}

@@ -10,6 +10,7 @@ import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
 import { AppState } from 'react-native';
 import { AppProvider, useApp, type AppRuntime } from '../src/ui/context/AppContext';
+import { ModelHubScreen } from '../src/ui/screens/ModelHubScreen';
 import { rssBudgetBytes } from '../src/core/device/tiers';
 import type { Row, SqlDriver } from '../src/core/db/SqlDriver';
 
@@ -19,13 +20,14 @@ const GB = 1024 ** 3;
 const MODELS_DIR = '/data/user/0/com.mnemopocket/files/models';
 const INITIAL_RSS = 0.25 * GB;
 
+let mockStartupRss = INITIAL_RSS;
 let mockRssSample: number | null = INITIAL_RSS;
 
 jest.mock('../src/platform/androidDevice', () => ({
   getAndroidDeviceInfo: jest.fn(async () => ({
     totalRamBytes: 6.8 * GB,
     availRamBytes: 4 * GB,
-    rssBytes: INITIAL_RSS,
+    rssBytes: mockStartupRss,
     gpuAccel: true,
     modelsDir: MODELS_DIR,
     snapshotsDir: `${MODELS_DIR}/kv_snapshots`,
@@ -110,12 +112,13 @@ async function settle(): Promise<void> {
   });
 }
 
-async function renderApp(): Promise<ReactTestRenderer.ReactTestRenderer> {
+async function renderApp(children?: React.ReactNode): Promise<ReactTestRenderer.ReactTestRenderer> {
   let tree!: ReactTestRenderer.ReactTestRenderer;
   await ReactTestRenderer.act(async () => {
     tree = ReactTestRenderer.create(
       <AppProvider>
         <Probe />
+        {children}
       </AppProvider>,
     );
   });
@@ -141,11 +144,47 @@ beforeEach(() => {
   jest.useFakeTimers();
   jest.clearAllMocks();
   runtime = null;
+  mockStartupRss = INITIAL_RSS;
   mockRssSample = INITIAL_RSS;
 });
 
 afterEach(() => {
   jest.useRealTimers();
+});
+
+it.each([0, -1])('shows unknown RSS and no healthy indicator until a valid sample arrives (%p)', async rssBytes => {
+  mockStartupRss = rssBytes;
+  mockRssSample = null;
+  const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+  const tree = await renderApp(<ModelHubScreen />);
+  const hardwareText = () =>
+    tree.root.find(node =>
+      node.children.some(child => typeof child === 'string' && child.includes('当前 RSS')),
+    ).children.join('');
+
+  try {
+    expect(runtime!.device!.rssBytes).toBe(rssBytes);
+    expect(runtime!.memoryHealthy).toBe(false);
+    expect(hardwareText()).toBe('物理内存：6.8 GB · 当前 RSS：未知');
+
+    mockRssSample = 0.5 * GB;
+    await ReactTestRenderer.act(async () => {
+      await jest.advanceTimersByTimeAsync(60_000);
+    });
+    expect(runtime!.memoryHealthy).toBe(true);
+    expect(hardwareText()).toBe('物理内存：6.8 GB · 当前 RSS：512 MB');
+
+    // A later failure must keep the last known reading and its health state.
+    mockRssSample = null;
+    await ReactTestRenderer.act(async () => {
+      await jest.advanceTimersByTimeAsync(60_000);
+    });
+    expect(runtime!.memoryHealthy).toBe(true);
+    expect(hardwareText()).toBe('物理内存：6.8 GB · 当前 RSS：512 MB');
+  } finally {
+    warn.mockRestore();
+    await ReactTestRenderer.act(async () => tree.unmount());
+  }
 });
 
 it('samples once at startup, then refreshes device.rssBytes every 60s', async () => {
