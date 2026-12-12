@@ -181,8 +181,8 @@ export class FactStore {
    *  - confidence < threshold → store as 'uncertain', keep old fact valid
    *  - user-locked facts are never auto-overwritten by background extraction
    */
-  async upsert(personaId: string, input: FactInput): Promise<UpsertOutcome> {
-    return this.db.transaction(async tx => {
+  async upsert(personaId: string, input: FactInput, db: SqlDriver = this.db): Promise<UpsertOutcome> {
+    return db.transaction(async tx => {
       const t = this.now();
       const { rows } = await tx.execute(
         `SELECT * FROM fact_nodes WHERE persona_id = ? AND entity = ? AND attribute = ? AND status = 'valid'
