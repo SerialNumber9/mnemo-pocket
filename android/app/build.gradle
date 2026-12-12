@@ -244,6 +244,13 @@ dependencies {
     // The version of react-native is set by the React Native Gradle Plugin
     implementation("com.facebook.react:react-android")
 
+    // Background-extraction scheduling evaluation (docs/background-extraction-scheduling.md).
+    // 2.9.1 is a conservative stable release; androidx.work does not appear in any
+    // transitive dependency of this project (RN 0.89's version catalog has no entry
+    // for it), so this version's compatibility with AGP 9.2.1 must be confirmed by
+    // CI (:app:compileDebugKotlin) — see the doc §5.
+    implementation("androidx.work:work-runtime-ktx:2.9.1")
+
     if (hermesEnabled.toBoolean()) {
         implementation("com.facebook.react:hermes-android")
     } else {
