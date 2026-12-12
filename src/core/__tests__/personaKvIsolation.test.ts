@@ -9,7 +9,8 @@
  *  - persona change → exactly one clearCache, before the snapshot load of the
  *    new persona and before its reply;
  *  - persona without a snapshot → clearCache and no loadSession;
- *  - a failed loadSession still marks the persona warm.
+ *  - an empty or failed loadSession still marks the persona warm;
+ *  - a failed saveSession leaves the persona warm and the snapshot retryable.
  */
 import { migrate } from '../db/schema';
 import type { InferenceEngine } from '../inference/InferenceEngine';
@@ -27,6 +28,7 @@ class TrackingEngine extends MockInferenceEngine {
   readonly calls: string[] = [];
   loads: string[] = [];
   failLoad = false;
+  tokensLoaded = 64;
 
   async clearCache(): Promise<void> {
     this.calls.push('clearCache');
@@ -36,7 +38,7 @@ class TrackingEngine extends MockInferenceEngine {
     this.calls.push(`loadSession:${path}`);
     if (this.failLoad) throw new Error('snapshot unreadable');
     this.loads.push(path);
-    return { tokensLoaded: 64 };
+    return { tokensLoaded: this.tokensLoaded };
   }
 }
 
@@ -115,6 +117,44 @@ describe('ChatOrchestrator KV isolation across personas', () => {
     await make('C').send('hello C');
     expect(engine.calls).toEqual(['clearCache']);
     expect(engine.loads).toEqual([]);
+  });
+
+  it('marks the persona warm even when loadSession restores zero tokens', async () => {
+    const { personas, engine, make } = await setup();
+    await personas.create({ id: 'A', name: 'A', baseSystemPrompt: 'a' });
+    await personas.setKvSnapshotPath('A', '/tmp/kv/empty.bin');
+    engine.tokensLoaded = 0;
+    const saveSession = jest.spyOn(engine, 'saveSession');
+    const orchestrator = make('A');
+
+    await orchestrator.send('first');
+    expect(engine.calls).toEqual(['clearCache', 'loadSession:/tmp/kv/empty.bin']);
+    expect(orchestrator).toHaveProperty('kvWarmPersonaId', 'A');
+
+    // Warm tracks the active persona, regardless of how many tokens were restored.
+    await orchestrator.send('second');
+    expect(engine.calls).toEqual(['clearCache', 'loadSession:/tmp/kv/empty.bin']);
+    expect(saveSession).not.toHaveBeenCalled();
+  });
+
+  it('keeps the persona warm after a rejected saveSession and retries the save on the next reply', async () => {
+    const { personas, engine, make } = await setup();
+    await personas.create({ id: 'A', name: 'A', baseSystemPrompt: 'a' });
+    const orchestrator = make('A');
+    const saveSession = jest.spyOn(engine, 'saveSession').mockRejectedValueOnce(new Error('disk full'));
+    jest.spyOn(engine, 'tokenize').mockResolvedValue([7, 8, 9]);
+
+    const first = await orchestrator.send('first');
+    expect(first.assistantMessage.content).toBeTruthy();
+    expect(saveSession).toHaveBeenCalledTimes(1);
+    expect(saveSession).toHaveBeenCalledWith('/tmp/kv/kv_A.bin', 3);
+    expect((await personas.get('A'))?.kvSnapshotPath).toBeNull();
+    expect(orchestrator).toHaveProperty('kvWarmPersonaId', 'A');
+
+    await orchestrator.send('second');
+    expect(engine.calls).toEqual(['clearCache']);
+    expect(saveSession).toHaveBeenCalledTimes(2);
+    expect((await personas.get('A'))?.kvSnapshotPath).toBe('/tmp/kv/kv_A.bin');
   });
 
   it('a failed loadSession still marks the persona warm: the next reply does not clear again', async () => {
