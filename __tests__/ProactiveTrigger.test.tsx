@@ -1,22 +1,23 @@
 /**
  * Proactive trigger card contract:
  * - The earliest due `ready` trigger is shown at most one at a time.
- * - Tapping the card body consumes it (status `sent`); the close button rejects
- *   it (`dismissed`). Either way the card disappears and never comes back after
- *   a refresh in the same session.
+ * - Tapping the card body appends its text as an assistant message before
+ *   marking it `sent`. A failed append leaves it `ready` for retry.
+ * - Delivery and dismissal both hide the card for this session, even if the
+ *   status write fails.
  * - The card falls back to `eventSummary` when no precomputed message exists.
  * - No due trigger means no card.
  *
  * The screen reads triggers through `facts.database` (FactStore's shared
- * driver), so this test uses a real TriggerStore over the Node sqlite driver —
- * no trigger-store mocks, and the DB remains the source of truth.
+ * driver). Both stores use real SQLite except for individual failure injections.
  */
 import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
-import { TouchableOpacity } from 'react-native';
+import { FlatList, TextInput, TouchableOpacity } from 'react-native';
 import type { SqlDriver } from '../src/core/db/SqlDriver';
 import { migrate } from '../src/core/db/schema';
 import type { FactStore } from '../src/core/memory/factStore';
+import { MessageStore } from '../src/core/memory/messageStore';
 import { DEFAULT_PERSONA_ID, PersonaStore } from '../src/core/memory/personaStore';
 import { TriggerStore, TRIGGER_EXPIRE_MS } from '../src/core/memory/triggerStore';
 import { ChatScreen, relativeDayLabel } from '../src/ui/screens/ChatScreen';
@@ -126,7 +127,10 @@ function harness(db: SqlDriver): Harness {
     downloads: null,
     downloadStates: {},
     setTierOverride: () => undefined,
-    refreshState: async () => undefined,
+    refreshState: async () => {
+      messages = await new MessageStore(db).recent(DEFAULT_PERSONA_ID);
+      runtime.messages = messages;
+    },
     runDreamNow: async () => null,
     switchPersona: async () => ({ ok: false as const, reason: 'not_ready' as const }),
   } as unknown as AppRuntime;
@@ -160,6 +164,12 @@ async function flush(): Promise<void> {
 async function render(h: Harness): Promise<ReactTestRenderer.ReactTestRenderer> {
   mockedUseApp.mockReturnValue(h.runtime);
   let tree!: ReactTestRenderer.ReactTestRenderer;
+  // Model the provider re-render after refreshState reads the new chat history.
+  const refreshState = h.runtime.refreshState;
+  h.runtime.refreshState = async () => {
+    await refreshState();
+    tree.update(<ChatScreen />);
+  };
   await ReactTestRenderer.act(async () => {
     tree = ReactTestRenderer.create(<ChatScreen />);
   });
@@ -235,7 +245,7 @@ it('dismiss marks the trigger dismissed, hides it, and it stays hidden on refres
   close();
 });
 
-it('the card body consumes the trigger as sent and hides it', async () => {
+it('the card body delivers the message, marks the trigger sent and hides it', async () => {
   const { db, close } = await setup();
   await insertTrigger(db, { id: 't1', triggerAt: Date.now() - 60_000 });
   const h = harness(db);
@@ -246,6 +256,129 @@ it('the card body consumes the trigger as sent and hides it', async () => {
   expect(findCard(tree)).toBeUndefined();
   const { rows } = await db.execute(`SELECT status FROM proactive_triggers WHERE id = 't1'`);
   expect(rows[0].status).toBe('sent');
+  const messages = await db.execute('SELECT role, content FROM messages');
+  expect(messages.rows).toEqual([{ role: 'assistant', content: '关怀 t1' }]);
+
+  await ReactTestRenderer.act(async () => tree.unmount());
+  close();
+});
+
+it('appends the precomputed message to the chat as an assistant turn with extracted = 0', async () => {
+  const { db, close } = await setup();
+  const content = '明天面试加油！';
+  await insertTrigger(db, { id: 't1', triggerAt: Date.now() - 60_000, precomputedMessage: content });
+  const tree = await render(harness(db));
+
+  await press(findCardMain(tree));
+
+  const { rows } = await db.execute('SELECT persona_id, role, content, extracted FROM messages');
+  expect(rows).toEqual([{ persona_id: DEFAULT_PERSONA_ID, role: 'assistant', content, extracted: 0 }]);
+  expect(textOf(tree.root.findByType(FlatList))).toContain(content);
+
+  await ReactTestRenderer.act(async () => tree.unmount());
+  close();
+});
+
+it('appends eventSummary when precomputedMessage is null', async () => {
+  const { db, close } = await setup();
+  await insertTrigger(db, { id: 't1', triggerAt: Date.now() - 60_000, eventSummary: '明天有面试', precomputedMessage: null });
+  const tree = await render(harness(db));
+
+  await press(findCardMain(tree));
+
+  const { rows } = await db.execute('SELECT role, content FROM messages');
+  expect(rows).toEqual([{ role: 'assistant', content: '明天有面试' }]);
+  expect(textOf(tree.root.findByType(FlatList))).toContain('明天有面试');
+
+  await ReactTestRenderer.act(async () => tree.unmount());
+  close();
+});
+
+it('leaves the trigger ready when append fails', async () => {
+  const { db, close } = await setup();
+  await insertTrigger(db, { id: 't1', triggerAt: Date.now() - 60_000 });
+  const tree = await render(harness(db));
+  const append = jest.spyOn(MessageStore.prototype, 'append').mockRejectedValueOnce(new Error('db busy'));
+  const markStatus = jest.spyOn(TriggerStore.prototype, 'markStatus');
+
+  await press(findCardMain(tree));
+
+  expect(append).toHaveBeenCalledTimes(1);
+  const { rows } = await db.execute(`SELECT status FROM proactive_triggers WHERE id = 't1'`);
+  expect(rows[0].status).toBe('ready');
+  expect(markStatus).not.toHaveBeenCalled();
+  expect((await db.execute('SELECT id FROM messages')).rows).toHaveLength(0);
+  expect(findCard(tree)).toBeDefined();
+
+  await press(findCardMain(tree));
+  expect(markStatus).toHaveBeenCalledWith('t1', 'sent');
+  expect((await db.execute('SELECT id FROM messages')).rows).toHaveLength(1);
+  expect(findCard(tree)).toBeUndefined();
+
+  await ReactTestRenderer.act(async () => tree.unmount());
+  jest.restoreAllMocks();
+  close();
+});
+
+it('keeps the delivered message and hides the card for the session when markStatus fails', async () => {
+  const { db, close } = await setup();
+  await insertTrigger(db, { id: 't1', triggerAt: Date.now() - 60_000 });
+  const h = harness(db);
+  const tree = await render(h);
+  const markStatus = jest.spyOn(TriggerStore.prototype, 'markStatus').mockRejectedValueOnce(new Error('db busy'));
+
+  await press(findCardMain(tree));
+
+  expect(markStatus).toHaveBeenCalledWith('t1', 'sent');
+  const { rows } = await db.execute(`SELECT status FROM proactive_triggers WHERE id = 't1'`);
+  expect(rows[0].status).toBe('ready');
+  expect(findCard(tree)).toBeUndefined();
+  expect(textOf(tree.root.findByType(FlatList))).toContain('关怀 t1');
+  await refresh(tree, h);
+  expect(findCard(tree)).toBeUndefined();
+  const messages = await db.execute('SELECT role, content FROM messages');
+  expect(messages.rows).toEqual([{ role: 'assistant', content: '关怀 t1' }]);
+
+  await ReactTestRenderer.act(async () => tree.unmount());
+  jest.restoreAllMocks();
+  close();
+});
+
+it('delivers a double-tapped card once without interrupting a streaming reply', async () => {
+  const { db, close } = await setup();
+  await insertTrigger(db, { id: 't1', triggerAt: Date.now() - 60_000 });
+  const h = harness(db);
+  let finish!: () => void;
+  const send = jest.fn((_text: string, options: { onToken: (text: string) => void }) => {
+    options.onToken('正在回复');
+    return new Promise<void>(resolve => {
+      finish = resolve;
+    });
+  });
+  h.runtime.orchestrator = { send, onInputChange: jest.fn() } as unknown as AppRuntime['orchestrator'];
+  const tree = await render(h);
+  const input = tree.root.findByType(TextInput);
+  await ReactTestRenderer.act(async () => {
+    input.props.onChangeText('你好');
+  });
+  let sending!: Promise<void>;
+  await ReactTestRenderer.act(async () => {
+    sending = input.props.onSubmitEditing();
+  });
+
+  const tap = findCardMain(tree).props.onPress;
+  await ReactTestRenderer.act(async () => {
+    await Promise.all([tap(), tap()]);
+  });
+
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(textOf(tree.root.findByType(FlatList))).toContain('关怀 t1');
+  expect(textOf(tree.root.findByType(FlatList))).toContain('正在回复');
+  expect((await db.execute('SELECT id FROM messages')).rows).toHaveLength(1);
+  await ReactTestRenderer.act(async () => {
+    finish();
+    await sending;
+  });
 
   await ReactTestRenderer.act(async () => tree.unmount());
   close();

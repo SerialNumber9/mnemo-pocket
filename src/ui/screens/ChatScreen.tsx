@@ -9,7 +9,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import type { Message } from '../../core/memory/messageStore';
+import { MessageStore, type Message } from '../../core/memory/messageStore';
 import { moodLabelFromValence } from '../../core/memory/personaStore';
 import { TriggerStore, TRIGGER_EXPIRE_MS, type ProactiveTrigger } from '../../core/memory/triggerStore';
 import { SendStoppedError } from '../../core/orchestrator/chatOrchestrator';
@@ -113,10 +113,26 @@ export function ChatScreen() {
   }, [refreshTriggers, messages]);
 
   const resolveTrigger = async (trigger: ProactiveTrigger, status: 'sent' | 'dismissed') => {
+    // Ignore a second tap or a stale card during a persona switch.
+    if (status === 'sent' && (handledTriggerIds.current.has(trigger.id) || trigger.personaId !== activePersonaId)) {
+      return;
+    }
     // Mark locally first so a concurrent refresh (messages changing mid-await)
     // never re-renders the card we are closing.
     handledTriggerIds.current.add(trigger.id);
     setActiveTrigger(null);
+    if (status === 'sent') {
+      if (!facts || !activePersonaId) return;
+      const messageStore = new MessageStore(facts.database);
+      try {
+        // Append first because marking sent before a failed insert would lose the message.
+        // Keep extracted = 0 so the next dream reads this as a normal assistant turn.
+        await messageStore.append(activePersonaId, 'assistant', trigger.precomputedMessage ?? trigger.eventSummary);
+      } catch {
+        handledTriggerIds.current.delete(trigger.id);
+        return refreshTriggers();
+      }
+    }
     if (triggerStore) {
       try {
         await triggerStore.markStatus(trigger.id, status);
@@ -124,6 +140,8 @@ export function ChatScreen() {
         // Local guard already prevents this session from showing it again.
       }
     }
+    // Refresh the chat even if markStatus failed. New messages also refresh the cards.
+    if (status === 'sent') return refreshState().catch(refreshTriggers);
     await refreshTriggers();
   };
 
