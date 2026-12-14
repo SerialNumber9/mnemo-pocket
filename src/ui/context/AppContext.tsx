@@ -32,6 +32,14 @@ import {
   DEFAULT_DOWNLOAD_MIRROR,
   type DownloadMirrorId,
 } from '../../platform/modelManager';
+import {
+  DEFAULT_REMOTE_API_CONFIG,
+  isRemoteApiReady,
+  OpenAICompatibleEngine,
+  parseRemoteApiConfig,
+  REMOTE_API_SETTINGS_KEY,
+  type RemoteApiConfig,
+} from '../../platform/remoteApiEngine';
 import { createEmbedderFn, disposeEmbedder, Embedder, loadEmbedderIfPresent } from '../../platform/embedder';
 import { LlamaEngine } from '../../platform/llamaEngine';
 import { registerAppDreamRuntime, waitForHeadlessRuntimeIdle } from '../../platform/dreamRuntime';
@@ -79,6 +87,8 @@ export interface AppRuntime {
   effectiveNCtx?: number;
   autoCompressContext?: boolean;
   setAutoCompressContext?: (enabled: boolean) => void;
+  remoteApiConfig?: RemoteApiConfig;
+  saveRemoteApiConfig?: (cfg: RemoteApiConfig) => Promise<void>;
   setTierOverride: (t: DeviceTier) => void;
   refreshState: () => Promise<void>;
   runDreamNow: () => Promise<DreamReport | null>;
@@ -125,6 +135,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [nCtxOverride, setNCtxOverrideState] = useState<number | null>(null);
   const nCtxOverrideRef = useRef<number | null>(null);
   const [autoCompressContext, setAutoCompressContextState] = useState<boolean>(true);
+  const [remoteApiConfig, setRemoteApiConfigState] = useState<RemoteApiConfig>(DEFAULT_REMOTE_API_CONFIG);
+  const remoteApiConfigRef = useRef<RemoteApiConfig>(DEFAULT_REMOTE_API_CONFIG);
+  const remoteEngine = useMemo(() => new OpenAICompatibleEngine(), []);
   const [embedderRssBytes, setEmbedderRssBytes] = useState(0);
   const [useRealEngine, setUseRealEngine] = useState(false);
   const mountedRef = useRef(true);
@@ -680,6 +693,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
         const triggers = new TriggerStore(db);
         const settings = new AppSettingsStore(db);
+        const savedRemote = parseRemoteApiConfig(await settings.get(REMOTE_API_SETTINGS_KEY));
+        remoteApiConfigRef.current = savedRemote;
+        remoteEngine.updateConfig(savedRemote);
+        setRemoteApiConfigState(savedRemote);
+        if (isRemoteApiReady(savedRemote)) {
+          engine.setTarget(remoteEngine);
+          setUseRealEngine(true);
+        }
         // The active persona is a persisted fact, not a constant. resolve keeps
         // the stored persona when it still exists, otherwise falls back to the
         // default one (and writes that back).
@@ -815,7 +836,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       engine.setTarget(mockEngine);
       realEngine.unload().catch(() => undefined);
     };
-  }, [applyTierBinding, engine, handleModelSetChange, mockEngine, realEngine, mutex, rebuildBackgroundHooks]);
+  }, [applyTierBinding, engine, handleModelSetChange, mockEngine, realEngine, remoteEngine, mutex, rebuildBackgroundHooks]);
 
   // Changing the tier only updates tier-derived state and re-resolves engine
   // paths; it never re-runs initialization (no DB reopen, no store rebuild).
@@ -865,6 +886,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const setAutoCompressContext = useCallback((enabled: boolean) => {
     setAutoCompressContextState(enabled);
   }, []);
+
+  const saveRemoteApiConfig = useCallback(
+    async (cfg: RemoteApiConfig): Promise<void> => {
+      remoteApiConfigRef.current = cfg;
+      remoteEngine.updateConfig(cfg);
+      setRemoteApiConfigState(cfg);
+      await stores?.settings.set(REMOTE_API_SETTINGS_KEY, JSON.stringify(cfg)).catch(() => undefined);
+
+      if (isRemoteApiReady(cfg)) {
+        engine.setTarget(remoteEngine);
+        setUseRealEngine(true);
+        backgroundHooksRef.current = undefined;
+      } else if (deviceRef.current) {
+        engine.setTarget(mockEngine);
+        setUseRealEngine(false);
+        await applyTierBinding(tierOverrideRef.current).catch(() => undefined);
+      }
+    },
+    [stores, remoteEngine, engine, mockEngine, applyTierBinding],
+  );
 
   useEffect(() => {
     if (stores) refreshState();
@@ -1042,6 +1083,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     effectiveNCtx: nCtxOverride ?? tier.nCtx,
     autoCompressContext,
     setAutoCompressContext,
+    remoteApiConfig,
+    saveRemoteApiConfig,
     setTierOverride,
     refreshState,
     runDreamNow,

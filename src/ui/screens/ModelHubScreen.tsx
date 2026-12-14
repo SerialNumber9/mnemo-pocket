@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { modelRepo, N_CTX_PRESETS, TIERS, type DeviceTier, type DownloadableModel } from '../../core/device/tiers';
 import { RSS_SOURCE_LABELS, type RssSource } from '../../platform/androidDevice';
 import {
@@ -17,6 +17,13 @@ import {
   requiredModelsForTier,
   type DownloadState,
 } from '../../platform/modelDownload';
+import {
+  DEFAULT_REMOTE_API_CONFIG,
+  isRemoteApiReady,
+  OpenAICompatibleEngine,
+  REMOTE_API_PRESETS,
+  type RemoteApiConfig,
+} from '../../platform/remoteApiEngine';
 import { useApp } from '../context/AppContext';
 
 const GB = 1024 ** 3;
@@ -58,6 +65,8 @@ export function ModelHubScreen() {
     effectiveNCtx = tier.nCtx,
     autoCompressContext = true,
     setAutoCompressContext,
+    remoteApiConfig = DEFAULT_REMOTE_API_CONFIG,
+    saveRemoteApiConfig,
     mutex,
   } = useApp();
   const [bench, setBench] = useState<BenchmarkResult | null>(null);
@@ -66,7 +75,14 @@ export function ModelHubScreen() {
   const [bundleBusy, setBundleBusy] = useState(false);
   const [bundleNotice, setBundleNotice] = useState<string | null>(null);
   const [importNotice, setImportNotice] = useState<string | null>(null);
+  const [apiDraft, setApiDraft] = useState<RemoteApiConfig>(remoteApiConfig);
+  const [apiNotice, setApiNotice] = useState<string | null>(null);
+  const [apiTesting, setApiTesting] = useState(false);
   const [, forceRender] = useState(0);
+
+  useEffect(() => {
+    setApiDraft(remoteApiConfig);
+  }, [remoteApiConfig]);
 
   useEffect(() => {
     if (!downloads) return;
@@ -123,6 +139,36 @@ export function ModelHubScreen() {
     }
   };
 
+  const onSaveApi = async (next: RemoteApiConfig = apiDraft) => {
+    setApiNotice(null);
+    await saveRemoteApiConfig?.(next);
+    setApiNotice(
+      isRemoteApiReady(next)
+        ? `已启用外部 API（${next.model}）`
+        : '已关闭外部 API，恢复纯本地离线模式',
+    );
+  };
+
+  const onTestApi = async () => {
+    if (apiTesting) return;
+    setApiTesting(true);
+    setApiNotice(null);
+    const t0 = Date.now();
+    try {
+      const probe = new OpenAICompatibleEngine({ ...apiDraft, enabled: true });
+      const res = await probe.complete({
+        prompt: '<|im_start|>user\n回复 OK<|im_end|>\n<|im_start|>assistant\n',
+        maxTokens: 16,
+        temperature: 0,
+      });
+      setApiNotice(`连接成功（${Date.now() - t0} ms）：${res.text.trim().slice(0, 40)}`);
+    } catch (err) {
+      setApiNotice(`连接失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setApiTesting(false);
+    }
+  };
+
   const onBenchmark = async () => {
     setBenching(true);
     setBenchNotice(null);
@@ -155,7 +201,11 @@ export function ModelHubScreen() {
           GPU 加速 (Vulkan)：{device?.gpuAccel ? '支持' : '未启用'} · 推荐档位：Tier-{recommendedTier}
         </Text>
         <Text style={styles.meta}>
-          推理后端：{usingMockEngine ? 'Mock 演示模式（下载后自动切换真实模型）' : 'llama.rn 本地推理'}
+          推理后端：{isRemoteApiReady(remoteApiConfig)
+            ? `外部 API（${remoteApiConfig.model}）`
+            : usingMockEngine
+              ? 'Mock 演示模式（下载后自动切换真实模型）'
+              : 'llama.rn 本地推理'}
         </Text>
       </View>
 
@@ -213,6 +263,79 @@ export function ModelHubScreen() {
             超出窗口的旧对话自动浓缩为滚动摘要，保持长对话连续不断档，无需新开会话。
           </Text>
         </TouchableOpacity>
+      </View>
+
+      <View style={styles.card}>
+        <View style={styles.cardHeaderRow}>
+          <Text style={styles.title}>外部 API 接入（OpenAI 兼容）</Text>
+          <TouchableOpacity
+            testID="toggle-remote-api"
+            onPress={() => {
+              const next = { ...apiDraft, enabled: !apiDraft.enabled };
+              setApiDraft(next);
+              onSaveApi(next);
+            }}
+            style={[styles.slotChip, apiDraft.enabled && styles.tierActive]}
+          >
+            <Text style={styles.chipText}>{apiDraft.enabled ? '已启用 ✓' : '未启用（纯离线）'}</Text>
+          </TouchableOpacity>
+        </View>
+        <Text style={styles.meta}>
+          支持 DeepSeek / 硅基流动 / OpenAI / 本地 Ollama 等兼容端点。仅在主动启用时发起外部请求，密钥仅存本机。
+        </Text>
+        <View style={styles.row}>
+          {REMOTE_API_PRESETS.map(p => (
+            <TouchableOpacity
+              key={p.label}
+              onPress={() => setApiDraft(prev => ({ ...prev, baseUrl: p.baseUrl, model: p.model }))}
+              style={styles.slotChip}
+            >
+              <Text style={styles.chipText}>{p.label}</Text>
+            </TouchableOpacity>
+          ))}
+        </View>
+        <TextInput
+          testID="remote-api-url"
+          style={styles.apiInput}
+          value={apiDraft.baseUrl}
+          placeholder="Base URL（如 https://api.deepseek.com/v1）"
+          placeholderTextColor="#666"
+          autoCapitalize="none"
+          onChangeText={v => setApiDraft(prev => ({ ...prev, baseUrl: v }))}
+        />
+        <TextInput
+          testID="remote-api-key"
+          style={styles.apiInput}
+          value={apiDraft.apiKey}
+          placeholder="API Key（本地 Ollama 可留空）"
+          placeholderTextColor="#666"
+          secureTextEntry
+          autoCapitalize="none"
+          onChangeText={v => setApiDraft(prev => ({ ...prev, apiKey: v }))}
+        />
+        <TextInput
+          testID="remote-api-model"
+          style={styles.apiInput}
+          value={apiDraft.model}
+          placeholder="模型名称（如 deepseek-chat）"
+          placeholderTextColor="#666"
+          autoCapitalize="none"
+          onChangeText={v => setApiDraft(prev => ({ ...prev, model: v }))}
+        />
+        <View style={styles.row}>
+          <TouchableOpacity testID="remote-api-save" onPress={() => onSaveApi(apiDraft)} style={styles.btn}>
+            <Text style={styles.btnText}>保存并应用</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            testID="remote-api-test"
+            disabled={apiTesting}
+            onPress={onTestApi}
+            style={styles.btnSecondary}
+          >
+            <Text style={styles.btnText}>{apiTesting ? '测试中…' : '测试连通性'}</Text>
+          </TouchableOpacity>
+        </View>
+        {apiNotice && <Text style={styles.meta}>{apiNotice}</Text>}
       </View>
 
       <View style={styles.card}>
@@ -368,6 +491,7 @@ const styles = StyleSheet.create({
   chip: { flex: 1, paddingVertical: 8, paddingHorizontal: 10, borderRadius: 8, backgroundColor: '#14171d', alignItems: 'center' },
   slotChip: { paddingVertical: 6, paddingHorizontal: 10, borderRadius: 8, backgroundColor: '#14171d' },
   chipText: { color: '#ddd', fontSize: 12, fontWeight: '600' },
+  apiInput: { color: '#eee', backgroundColor: '#111318', borderRadius: 8, paddingHorizontal: 10, paddingVertical: 8, fontSize: 13 },
   btn: { backgroundColor: '#3a2f55', paddingVertical: 10, paddingHorizontal: 16, borderRadius: 8, alignItems: 'center' },
   btnSecondary: { backgroundColor: '#333842', paddingVertical: 10, paddingHorizontal: 16, borderRadius: 8, alignItems: 'center' },
   btnText: { color: '#eee', fontSize: 14, fontWeight: '600' },
