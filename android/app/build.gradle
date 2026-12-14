@@ -1,0 +1,259 @@
+apply plugin: "com.android.application"
+apply plugin: "org.jetbrains.kotlin.android"
+apply plugin: "com.facebook.react"
+
+/**
+ * This is the configuration block to customize your React Native Android app.
+ * By default you don't need to apply any configuration, just uncomment the lines you need.
+ */
+react {
+    /* Folders */
+    //   The root of your project, i.e. where "package.json" lives. Default is '../..'
+    // root = file("../../")
+    //   The folder where the react-native NPM package is. Default is ../../node_modules/react-native
+    // reactNativeDir = file("../../node_modules/react-native")
+    //   The folder where the react-native Codegen package is. Default is ../../node_modules/@react-native/codegen
+    // codegenDir = file("../../node_modules/@react-native/codegen")
+    //   The cli.js file which is the React Native CLI entrypoint. Default is ../../node_modules/react-native/cli.js
+    // cliFile = file("../../node_modules/react-native/cli.js")
+
+    /* Variants */
+    //   The list of variants to that are debuggable. For those we're going to
+    //   skip the bundling of the JS bundle and the assets. Default is "debug", "debugOptimized".
+    //   If you add flavors like lite, prod, etc. you'll have to list your debuggableVariants.
+    // debuggableVariants = ["liteDebug", "liteDebugOptimized", "prodDebug", "prodDebugOptimized"]
+
+    /* Bundling */
+    //   A list containing the node command and its flags. Default is just 'node'.
+    // nodeExecutableAndArgs = ["node"]
+    //
+    //   The command to run when bundling. By default is 'bundle'
+    // bundleCommand = "ram-bundle"
+    //
+    //   The path to the CLI configuration file. Default is empty.
+    // bundleConfig = file(../rn-cli.config.js)
+    //
+    //   The name of the generated asset file containing your JS bundle
+    // bundleAssetName = "MyApplication.android.bundle"
+    //
+    //   The entry file for bundle generation. Default is 'index.android.js' or 'index.js'
+    // entryFile = file("../js/MyApplication.android.js")
+    //
+    //   A list of extra flags to pass to the 'bundle' commands.
+    //   See https://github.com/react-native-community/cli/blob/main/docs/commands.md#bundle
+    // extraPackagerArgs = []
+
+    /* Hermes Commands */
+    //   The hermes compiler command to run. By default it is 'hermesc'
+    // hermesCommand = "$rootDir/my-custom-hermesc/bin/hermesc"
+    //
+    //   The list of flags to pass to the Hermes compiler. By default is "-O", "-output-source-map"
+    // hermesFlags = ["-O", "-output-source-map"]
+
+    /* Autolinking */
+    autolinkLibrariesWithApp()
+}
+
+/**
+ * Set this to true to Run Proguard on Release builds to minify the Java bytecode.
+ */
+def enableProguardInReleaseBuilds = false
+
+/**
+ * The preferred build flavor of JavaScriptCore (JSC)
+ *
+ * For example, to use the international variant, you can use:
+ * `def jscFlavor = io.github.react-native-community:jsc-android-intl:2026004.+`
+ *
+ * The international variant includes ICU i18n library and necessary data
+ * allowing to use e.g. `Date.toLocaleString` and `String.localeCompare` that
+ * give correct results when using with locales other than en-US. Note that
+ * this variant is about 6MiB larger per architecture than default.
+ */
+def jscFlavor = 'io.github.react-native-community:jsc-android:2026004.+'
+
+/**
+ * Release signing configuration.
+ *
+ * The canonical file is `android/keystore.properties` (the Gradle root project here is
+ * `android/`, so this is `rootProject.file("keystore.properties")`).
+ * Expected keys: storeFile, storePassword, keyAlias, keyPassword.
+ *
+ * Every value can be overridden by an environment variable, which wins over the file:
+ *   MNEMO_KEYSTORE_FILE, MNEMO_KEYSTORE_PASSWORD, MNEMO_KEY_ALIAS, MNEMO_KEY_PASSWORD
+ * Relative `storeFile` / MNEMO_KEYSTORE_FILE paths are resolved against android/app/
+ * (the same rule as `storeFile file(...)` in the debug config), so a keystore kept in
+ * android/app/ can be referenced by bare file name.
+ *
+ * There is deliberately NO fallback to the debug signing config: a release build
+ * without a complete signing configuration fails (see the task graph check below).
+ * Debug builds never use any of this; `signingConfigs.debug` is untouched.
+ */
+def keystorePropertiesFile = rootProject.file("keystore.properties")
+def keystoreProperties = new Properties()
+// Only read the file when it exists; a debug build never requires it.
+if (keystorePropertiesFile.exists()) {
+    keystorePropertiesFile.withInputStream { keystoreProperties.load(it) }
+}
+
+def signingValue = { String envName, String propertyName ->
+    def envValue = System.getenv(envName)
+    if (envValue != null && !envValue.trim().isEmpty()) {
+        return envValue.trim()
+    }
+    def fileValue = keystoreProperties.getProperty(propertyName)
+    if (fileValue != null && !fileValue.trim().isEmpty()) {
+        return fileValue.trim()
+    }
+    return null
+}
+
+def releaseStoreFile = signingValue("MNEMO_KEYSTORE_FILE", "storeFile")
+def releaseStorePassword = signingValue("MNEMO_KEYSTORE_PASSWORD", "storePassword")
+def releaseKeyAlias = signingValue("MNEMO_KEY_ALIAS", "keyAlias")
+def releaseKeyPassword = signingValue("MNEMO_KEY_PASSWORD", "keyPassword")
+
+// Resolve the keystore path the same way `storeFile file(...)` would (relative paths
+// are relative to android/app/). A path from the environment may be absolute.
+def releaseStoreFileResolved = releaseStoreFile != null ? file(releaseStoreFile) : null
+
+def hasReleaseSigning =
+    releaseStoreFileResolved != null &&
+    releaseStorePassword != null &&
+    releaseKeyAlias != null &&
+    releaseKeyPassword != null
+
+// Fail fast, before any task runs, when a release APK/AAB is requested without a
+// complete signing configuration. We key on packaging/assembly task names (including
+// per-ABI split tasks such as packageReleaseArm64-v8a) rather than on any task whose
+// name merely contains "release", so `lintRelease`, `testReleaseUnitTest`, etc. still
+// run without a keystore. Debug-only builds never match these task names.
+def appProject = project
+gradle.taskGraph.whenReady { graph ->
+    def needsReleaseSigning = graph.allTasks.any { task ->
+        task.project.path == appProject.path &&
+            task.name ==~ /(?i)^(assemble|bundle|install|package|sign).*release.*/
+    }
+    if (!needsReleaseSigning) {
+        return
+    }
+    if (!hasReleaseSigning) {
+        throw new GradleException(
+            "Missing release signing configuration.\n" +
+            "Create ${keystorePropertiesFile} with storeFile, storePassword, keyAlias and keyPassword,\n" +
+            "or set MNEMO_KEYSTORE_FILE, MNEMO_KEYSTORE_PASSWORD, MNEMO_KEY_ALIAS and MNEMO_KEY_PASSWORD.\n" +
+            "Refusing to fall back to the debug keystore for a release build."
+        )
+    }
+    if (!releaseStoreFileResolved.exists()) {
+        throw new GradleException(
+            "Release keystore not found: ${releaseStoreFileResolved}\n" +
+            "Check storeFile in ${keystorePropertiesFile} (relative paths are resolved against android/app/)\n" +
+            "or set MNEMO_KEYSTORE_FILE to the absolute path of the keystore."
+        )
+    }
+}
+
+def appVersionName = "1.0"
+
+android {
+    ndkVersion rootProject.ext.ndkVersion
+    buildToolsVersion rootProject.ext.buildToolsVersion
+    compileSdk rootProject.ext.compileSdkVersion
+
+    namespace "com.mnemopocket"
+    defaultConfig {
+        applicationId "com.mnemopocket"
+        minSdkVersion rootProject.ext.minSdkVersion
+        targetSdkVersion rootProject.ext.targetSdkVersion
+        versionCode 1
+        versionName appVersionName
+    }
+    signingConfigs {
+        debug {
+            storeFile file('debug.keystore')
+            storePassword 'android'
+            keyAlias 'androiddebugkey'
+            keyPassword 'android'
+        }
+        // Populated only when a complete configuration is available. When it is not,
+        // no `signingConfig` is assigned to the release build type and the task-graph
+        // guard above fails the build instead of silently using the debug key.
+        if (hasReleaseSigning) {
+            release {
+                storeFile releaseStoreFileResolved
+                storePassword releaseStorePassword
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
+            }
+        }
+    }
+    // Split release APKs by ABI instead of shipping every native library in one APK.
+    // `universalApk true` additionally produces a fat APK for channels that require a
+    // single artifact.
+    splits {
+        abi {
+            enable true
+            universalApk true
+            reset()
+            include 'arm64-v8a', 'armeabi-v7a', 'x86_64'
+        }
+    }
+    buildTypes {
+        debug {
+            signingConfig signingConfigs.debug
+        }
+        release {
+            // Signed from android/keystore.properties (or MNEMO_* env vars); never
+            // from the debug keystore. See the guard near the top of this file.
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
+            minifyEnabled enableProguardInReleaseBuilds
+            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
+        }
+    }
+}
+
+/**
+ * Name release APKs by app name, version, ABI and build type, e.g.
+ *   MnemoPocket-1.0-arm64-v8a-release.apk
+ * The universal APK carries no ABI filter, so it is named
+ *   MnemoPocket-1.0-universal-release.apk
+ *
+ * This uses the androidComponents Variant API rather than the deprecated
+ * `applicationVariants.all` legacy API: the latter is removed or deprecated in
+ * AGP 9 (this project resolves AGP 9.2.1 through the React Native Gradle plugin),
+ * while `onVariants { output.outputFileName }` is supported on AGP 7.4 through 9.x.
+ */
+androidComponents {
+    onVariants(selector().withBuildType("release")) { variant ->
+        variant.outputs.each { output ->
+            def abi = output.filters.find {
+                it.filterType.toString() == "ABI"
+            }?.identifier
+            def abiSuffix = abi != null ? abi : "universal"
+            output.outputFileName.set(
+                "MnemoPocket-${appVersionName}-${abiSuffix}-${variant.buildType}.apk"
+            )
+        }
+    }
+}
+
+dependencies {
+    // The version of react-native is set by the React Native Gradle Plugin
+    implementation("com.facebook.react:react-android")
+
+    // Background-extraction scheduling evaluation (docs/background-extraction-scheduling.md).
+    // 2.9.1 is a conservative stable release; androidx.work does not appear in any
+    // transitive dependency of this project (RN 0.89's version catalog has no entry
+    // for it), so this version's compatibility with AGP 9.2.1 must be confirmed by
+    // CI (:app:compileDebugKotlin) — see the doc §5.
+    implementation("androidx.work:work-runtime-ktx:2.9.1")
+
+    if (hermesEnabled.toBoolean()) {
+        implementation("com.facebook.react:hermes-android")
+    } else {
+        implementation jscFlavor
+    }
+}
