@@ -4,6 +4,7 @@ import { FactStore } from '../memory/factStore';
 import { MessageStore, type Message } from '../memory/messageStore';
 import { moodLabelFromValence, PersonaStore } from '../memory/personaStore';
 import { assemblePrompt, budgetFor, estimateTokens } from '../prompt/assembler';
+import { compressDroppedTurns } from '../prompt/contextCompressor';
 import { ResourceMutex } from '../runtime/resourceMutex';
 import { Prefetcher } from './prefetcher';
 
@@ -110,6 +111,13 @@ export class ChatOrchestrator {
       engine: InferenceEngine;
       mutex: ResourceMutex;
       nCtx: number;
+      /** Optional KV store for persisting rolling compressed context summaries. */
+      settings?: {
+        get(key: string): Promise<string | null>;
+        set(key: string, value: string): Promise<void>;
+      };
+      /** Enable automatic compression of turns dropped from the sliding window (default true). */
+      autoCompress?: boolean;
       snapshotDir?: string;
       /**
        * Reloads the foreground GGUF if the engine is currently running the
@@ -126,6 +134,11 @@ export class ChatOrchestrator {
 
   onInputChange(text: string): void {
     this.prefetcher.onInput(text);
+  }
+
+  /** Dynamically updates the active context window when the user changes n_ctx in Model Hub. */
+  setNCtx(nCtx: number): void {
+    this.deps.nCtx = nCtx;
   }
 
   /**
@@ -342,6 +355,12 @@ export class ChatOrchestrator {
       .filter(m => m.id !== userMsg.id)
       .map(m => ({ role: m.role, content: m.content }));
 
+    const summaryKey = `rolling_summary:${personaId}`;
+    const rollingSummary =
+      this.deps.autoCompress !== false && this.deps.settings
+        ? await this.deps.settings.get(summaryKey).catch(() => null)
+        : null;
+
     const assembled = assemblePrompt(
       {
         persona: {
@@ -352,6 +371,7 @@ export class ChatOrchestrator {
         },
         userName: nameFact?.value ?? '你',
         coreFacts,
+        rollingSummary,
         capsules: recalled.map(c => c.text),
         ambient: opts.ambient ?? { timeOfDay: defaultTimeOfDay() },
         history,
@@ -445,6 +465,17 @@ export class ChatOrchestrator {
       throw new Error('Model returned an empty reply');
     }
     const assistantMsg = await this.persistReply(replyText, replacing);
+
+    // 5. Auto-compress dropped turns into rolling summary so long chats stay seamless
+    if (this.deps.autoCompress !== false && this.deps.settings && assembled.droppedTurns > 0) {
+      const dropped = history.slice(0, assembled.droppedTurns);
+      const nextSummary = await compressDroppedTurns(engine, rollingSummary, dropped).catch(
+        () => null,
+      );
+      if (nextSummary) {
+        await this.deps.settings.set(summaryKey, nextSummary).catch(() => undefined);
+      }
+    }
     return {
       userMessage: userMsg,
       assistantMessage: assistantMsg,

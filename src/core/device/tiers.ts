@@ -96,6 +96,9 @@ export const TIERS: Record<DeviceTier, TierProfile> = {
 /** Spec §1.2: peak RSS must stay below 55% of physical RAM. */
 export const RSS_BUDGET_RATIO = 0.55;
 
+/** Manual context window presets exposed in Model Hub (null = tier default). */
+export const N_CTX_PRESETS = [3072, 4096, 8192, 16384] as const;
+
 /**
  * Spec §3.1. Note: OS-reported RAM is usually below the marketing number
  * (an "8GB" phone reports ~7.3–7.6 GiB), so thresholds use a 0.5 GiB tolerance.

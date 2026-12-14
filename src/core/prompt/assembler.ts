@@ -27,6 +27,8 @@ export interface AssembleInput {
   persona: PersonaState;
   userName: string;
   coreFacts: string[];
+  /** Compact rolling summary of turns that fell out of the sliding window. */
+  rollingSummary?: string | null;
   capsules: string[];
   ambient: { timeOfDay: string; weatherOrActivity?: string };
   history: ChatTurn[]; // oldest → newest, excluding the pending user message
@@ -98,7 +100,10 @@ export function assemblePrompt(input: AssembleInput, budget: Budget, count: Toke
     (p.unresolvedThought ? ` | 心事: ${p.unresolvedThought}` : '');
   const header = `\n[Current Internal State]\n${stateLine}\n\n[Core User Profile (Valid Facts)]\n- 称呼: ${input.userName}\n`;
   const facts = fitLines(input.coreFacts.map(f => `- ${f}`), budget.zoneB - count(header), count);
-  const zoneB = header + facts.join('\n') + '<|im_end|>\n';
+  const summaryBlock = input.rollingSummary?.trim()
+    ? `\n\n[Earlier Conversation Summary]\n${input.rollingSummary.trim()}`
+    : '';
+  const zoneB = header + facts.join('\n') + summaryBlock + '<|im_end|>\n';
 
   // Zone C — recalled capsules + ambient anchor, attached to the latest user turn
   const anchor = `[环境: ${input.ambient.timeOfDay}${input.ambient.weatherOrActivity ? `, ${input.ambient.weatherOrActivity}` : ''}]`;

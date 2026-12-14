@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
-import { modelRepo, TIERS, type DeviceTier, type DownloadableModel } from '../../core/device/tiers';
+import { modelRepo, N_CTX_PRESETS, TIERS, type DeviceTier, type DownloadableModel } from '../../core/device/tiers';
 import { RSS_SOURCE_LABELS, type RssSource } from '../../platform/androidDevice';
 import {
   DEFAULT_DOWNLOAD_MIRROR,
@@ -53,6 +53,11 @@ export function ModelHubScreen() {
     setDownloadMirror,
     customOverrides = {},
     setCustomModelOverride,
+    nCtxOverride = null,
+    setNCtxOverride,
+    effectiveNCtx = tier.nCtx,
+    autoCompressContext = true,
+    setAutoCompressContext,
     mutex,
   } = useApp();
   const [bench, setBench] = useState<BenchmarkResult | null>(null);
@@ -170,6 +175,44 @@ export function ModelHubScreen() {
             </TouchableOpacity>
           );
         })}
+      </View>
+
+      <View style={styles.card}>
+        <Text style={styles.title}>上下文窗口 (n_ctx) 与自动压缩</Text>
+        <Text style={styles.meta}>
+          当前生效：{effectiveNCtx} tokens{nCtxOverride ? '（手动档位）' : `（Tier-${tier.tier} 默认）`} · 越高越占内存
+        </Text>
+        <View style={styles.row}>
+          <TouchableOpacity
+            testID="nctx-auto"
+            onPress={() => setNCtxOverride?.(null)}
+            style={[styles.slotChip, nCtxOverride === null && styles.tierActive]}
+          >
+            <Text style={styles.chipText}>自动 ({tier.nCtx})</Text>
+          </TouchableOpacity>
+          {N_CTX_PRESETS.map(v => (
+            <TouchableOpacity
+              key={v}
+              testID={`nctx-${v}`}
+              onPress={() => setNCtxOverride?.(v)}
+              style={[styles.slotChip, nCtxOverride === v && styles.tierActive]}
+            >
+              <Text style={styles.chipText}>{v}</Text>
+            </TouchableOpacity>
+          ))}
+        </View>
+        <TouchableOpacity
+          testID="toggle-auto-compress"
+          onPress={() => setAutoCompressContext?.(!autoCompressContext)}
+          style={[styles.tierRow, autoCompressContext && styles.tierActive]}
+        >
+          <Text style={styles.tierTitle}>
+            自动压缩上下文：{autoCompressContext ? '已开启 ✓' : '已关闭'}
+          </Text>
+          <Text style={styles.meta}>
+            超出窗口的旧对话自动浓缩为滚动摘要，保持长对话连续不断档，无需新开会话。
+          </Text>
+        </TouchableOpacity>
       </View>
 
       <View style={styles.card}>

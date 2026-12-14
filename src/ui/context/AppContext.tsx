@@ -74,6 +74,11 @@ export interface AppRuntime {
   setDownloadMirror?: (m: DownloadMirrorId) => void;
   customOverrides?: CustomModelOverrides;
   setCustomModelOverride?: (slot: keyof CustomModelOverrides, fileName: string | null) => void;
+  nCtxOverride?: number | null;
+  setNCtxOverride?: (nCtx: number | null) => void;
+  effectiveNCtx?: number;
+  autoCompressContext?: boolean;
+  setAutoCompressContext?: (enabled: boolean) => void;
   setTierOverride: (t: DeviceTier) => void;
   refreshState: () => Promise<void>;
   runDreamNow: () => Promise<DreamReport | null>;
@@ -117,6 +122,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [downloadMirror, setDownloadMirrorState] = useState<DownloadMirrorId>(DEFAULT_DOWNLOAD_MIRROR);
   const [customOverrides, setCustomOverridesState] = useState<CustomModelOverrides>({});
   const customOverridesRef = useRef<CustomModelOverrides>({});
+  const [nCtxOverride, setNCtxOverrideState] = useState<number | null>(null);
+  const nCtxOverrideRef = useRef<number | null>(null);
+  const [autoCompressContext, setAutoCompressContextState] = useState<boolean>(true);
   const [embedderRssBytes, setEmbedderRssBytes] = useState(0);
   const [useRealEngine, setUseRealEngine] = useState(false);
   const mountedRef = useRef(true);
@@ -232,7 +240,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const buildOrchestrator = useCallback(
     (
       personaId: string,
-      s: { personas: PersonaStore; messages: MessageStore; facts: FactStore; episodic: EpisodicStore },
+      s: { personas: PersonaStore; messages: MessageStore; facts: FactStore; episodic: EpisodicStore; settings: AppSettingsStore },
     ): ChatOrchestrator => {
       const dev = deviceRef.current;
       return new ChatOrchestrator({
@@ -243,7 +251,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         episodic: s.episodic,
         engine,
         mutex,
-        nCtx: dev ? profileDevice(dev).nCtx : TIERS[2].nCtx,
+        nCtx: nCtxOverrideRef.current ?? (dev ? profileDevice(dev).nCtx : TIERS[2].nCtx),
+        settings: s.settings,
         snapshotDir: dev?.snapshotsDir,
         ensureForegroundModel: async () => (await backgroundHooksRef.current?.ensureForeground()) ?? false,
       });
@@ -298,7 +307,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (!mutex.acquireForeground()) return false;
     const generation = ++bindGeneration.current;
     try {
-      const tierProfile = TIERS[tierId];
+      const tierProfile = nCtxOverrideRef.current
+        ? { ...TIERS[tierId], nCtx: nCtxOverrideRef.current }
+        : TIERS[tierId];
       const paths = resolveEnginePaths(
         coordinator.installed.map(m => m.fileName),
         tierProfile,
@@ -456,7 +467,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const dev = deviceRef.current;
       if (!dev) return;
       const tierId = tierOverrideRef.current ?? profileDevice(dev).tier;
-      const tierProfile = TIERS[tierId];
+      const tierProfile = nCtxOverrideRef.current
+        ? { ...TIERS[tierId], nCtx: nCtxOverrideRef.current }
+        : TIERS[tierId];
       const paths = resolveEnginePaths(
         installedFileNames,
         tierProfile,
@@ -687,7 +700,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           episodic,
           engine,
           mutex,
-          nCtx: profileDevice(dev).nCtx,
+          nCtx: nCtxOverrideRef.current ?? profileDevice(dev).nCtx,
+          settings,
           snapshotDir: dev.snapshotsDir,
           ensureForegroundModel: async () => (await backgroundHooksRef.current?.ensureForeground()) ?? false,
         });
@@ -834,6 +848,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     },
     [downloads, handleModelSetChange],
   );
+
+  const setNCtxOverride = useCallback(
+    (nCtx: number | null) => {
+      nCtxOverrideRef.current = nCtx;
+      setNCtxOverrideState(nCtx);
+      const effective = nCtx ?? tier.nCtx;
+      orchestratorRef.current?.setNCtx(effective);
+      if (deviceRef.current) {
+        applyTierBinding(tierOverrideRef.current).catch(() => undefined);
+      }
+    },
+    [tier.nCtx, applyTierBinding],
+  );
+
+  const setAutoCompressContext = useCallback((enabled: boolean) => {
+    setAutoCompressContextState(enabled);
+  }, []);
 
   useEffect(() => {
     if (stores) refreshState();
@@ -1006,6 +1037,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setDownloadMirror,
     customOverrides,
     setCustomModelOverride,
+    nCtxOverride,
+    setNCtxOverride,
+    effectiveNCtx: nCtxOverride ?? tier.nCtx,
+    autoCompressContext,
+    setAutoCompressContext,
     setTierOverride,
     refreshState,
     runDreamNow,
