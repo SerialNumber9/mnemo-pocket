@@ -39,6 +39,7 @@ local.properties
 /keystore.properties
 /android/keystore.properties
 *.jks
+*.p12
 .kotlin/
 /android/app/src/main/assets/ggml-hexagon/
 

@@ -45,24 +45,38 @@ jobs:
       - name: Assemble signed universal release APK
         working-directory: android
         shell: bash
+        env:
+          MNEMO_KEYSTORE_BASE64: ${{ secrets.MNEMO_KEYSTORE_BASE64 }}
+          SECRET_STORE_PASS: ${{ secrets.MNEMO_KEYSTORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.MNEMO_KEY_ALIAS }}
+          SECRET_KEY_PASS: ${{ secrets.MNEMO_KEY_PASSWORD }}
         run: |
           set -o pipefail
           export MNEMO_KEYSTORE_FILE="$RUNNER_TEMP/mnemo-release.p12"
-          export MNEMO_KEY_ALIAS=mnemo-alpha
-          password="$(openssl rand -hex 16)"
-          export MNEMO_KEYSTORE_PASSWORD="$password" MNEMO_KEY_PASSWORD="$password"
           trap 'rm -f "$MNEMO_KEYSTORE_FILE"' EXIT
-          keytool -genkeypair -noprompt -storetype PKCS12 \
-            -keystore "$MNEMO_KEYSTORE_FILE" -alias "$MNEMO_KEY_ALIAS" \
-            -storepass:env MNEMO_KEYSTORE_PASSWORD -keypass:env MNEMO_KEY_PASSWORD \
-            -keyalg RSA -keysize 2048 -validity 365 -dname "CN=MnemoPocket Alpha"
+          if [[ -n "$MNEMO_KEYSTORE_BASE64" && -n "$SECRET_STORE_PASS" && -n "$SECRET_KEY_ALIAS" && -n "$SECRET_KEY_PASS" ]]; then
+            echo "Using persistent release keystore from repository secrets (in-place upgrade enabled)."
+            printf '%s' "$MNEMO_KEYSTORE_BASE64" | base64 -d > "$MNEMO_KEYSTORE_FILE"
+            export MNEMO_KEYSTORE_PASSWORD="$SECRET_STORE_PASS"
+            export MNEMO_KEY_ALIAS="$SECRET_KEY_ALIAS"
+            export MNEMO_KEY_PASSWORD="$SECRET_KEY_PASS"
+          else
+            echo "::warning::Persistent keystore secrets not configured; falling back to a disposable CI key (in-place upgrade will not work across CI builds)."
+            export MNEMO_KEY_ALIAS=mnemo-alpha
+            password="$(openssl rand -hex 16)"
+            export MNEMO_KEYSTORE_PASSWORD="$password" MNEMO_KEY_PASSWORD="$password"
+            keytool -genkeypair -noprompt -storetype PKCS12 \
+              -keystore "$MNEMO_KEYSTORE_FILE" -alias "$MNEMO_KEY_ALIAS" \
+              -storepass:env MNEMO_KEYSTORE_PASSWORD -keypass:env MNEMO_KEY_PASSWORD \
+              -keyalg RSA -keysize 2048 -validity 365 -dname "CN=MnemoPocket Alpha"
+          fi
           ./gradlew assembleRelease --no-daemon
 
       - name: Prepare release assets
         shell: bash
         run: |
           TAG="${GITHUB_REF_NAME}"
-          SRC="android/app/build/outputs/apk/release/MnemoPocket-1.0-universal-release.apk"
+          SRC="$(ls android/app/build/outputs/apk/release/*-universal-release.apk | head -1)"
           OUT="MnemoPocket-${TAG}-universal.apk"
           cp "$SRC" "$OUT"
           sha256sum "$OUT" > SHA256SUMS.txt

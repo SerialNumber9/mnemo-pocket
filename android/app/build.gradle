@@ -154,7 +154,13 @@ gradle.taskGraph.whenReady { graph ->
     }
 }
 
-def appVersionName = "1.0"
+def versionProps = new Properties()
+def versionPropsFile = rootProject.file("version.properties")
+if (versionPropsFile.exists()) {
+    versionPropsFile.withInputStream { versionProps.load(it) }
+}
+def appVersionCode = (System.getenv("MNEMO_VERSION_CODE") ?: versionProps.getProperty("VERSION_CODE", "1")).toInteger()
+def appVersionName = System.getenv("MNEMO_VERSION_NAME") ?: versionProps.getProperty("VERSION_NAME", "1.0")
 
 android {
     ndkVersion rootProject.ext.ndkVersion
@@ -166,7 +172,7 @@ android {
         applicationId "com.mnemopocket"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 1
+        versionCode appVersionCode
         versionName appVersionName
     }
     signingConfigs {
