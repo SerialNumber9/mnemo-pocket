@@ -91,11 +91,10 @@ describe('MnemoDownloadModule native contract', () => {
     expect(flat).toContain('Model size mismatch: server reports');
   });
 
-  it('only accepts Hugging Face HTTPS sources and safe flat file names', () => {
-    expect(flat).toContain(
-      'if (!url.startsWith("https://huggingface.co/", ignoreCase = true))',
-    );
-    expect(flat).toContain('Only Hugging Face HTTPS sources are allowed');
+  it('only accepts Hugging Face / HF-Mirror HTTPS sources and safe flat file names', () => {
+    expect(flat).toContain('url.startsWith("https://huggingface.co/", ignoreCase = true)');
+    expect(flat).toContain('url.startsWith("https://hf-mirror.com/", ignoreCase = true)');
+    expect(flat).toContain('Only Hugging Face / HF-Mirror HTTPS sources are allowed');
     expect(flat).toContain('Invalid model file name');
     expect(flat).toContain(`name.contains('/')`);
     expect(flat).toContain(`name.contains('\\\\')`);
